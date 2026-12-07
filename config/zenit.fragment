@@ -1,0 +1,36 @@
+# Zenit-Kernel — ustawienia dla codziennego użytku, nakładane na config/x86_64/default z openSUSE.
+# Format jak w merge_config.sh: „CONFIG_X=y|m|<liczba>|"tekst"” albo „# CONFIG_X is not set”.
+# Opcje typu „wybór” (choice) trzeba ustawić dla WSZYSTKICH członków, inaczej Kconfig wybierze po swojemu.
+# Po `make olddefconfig` build.zsharp porównuje to, co tu jest, z wynikiem i ostrzega o rozbieżnościach.
+
+# ── Zgodność sprzętowa (poziom x86-64-v1) ──
+# Kod jądra jest kompilowany dla bazowego x86-64, bez -march=native, więc działa na każdym 64-bitowym procesorze
+# (Pentium 4 z EM64T/Core 2/AMD K8 i nowsze). To ustawienie jest też pilnowane w config.toml ([verify] forbidden).
+# CONFIG_X86_NATIVE_CPU is not set
+
+# ── Pamięć: MGLRU, zswap ──
+# Multi-gen LRU włączone domyślnie: lepsza reakcja systemu przy presji pamięci (przeglądarka + IDE + maszyny wirtualne).
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_ENABLED=y
+# zswap włączony od startu, kompresja zstd (lepszy stopień kompresji niż lzo przy podobnej szybkości).
+CONFIG_ZSWAP=y
+CONFIG_ZSWAP_DEFAULT_ON=y
+CONFIG_CRYPTO_ZSTD=y
+CONFIG_ZSWAP_COMPRESSOR_DEFAULT_ZSTD=y
+# CONFIG_ZSWAP_COMPRESSOR_DEFAULT_LZO is not set
+# CONFIG_ZSWAP_COMPRESSOR_DEFAULT_LZ4 is not set
+# CONFIG_ZSWAP_COMPRESSOR_DEFAULT_DEFLATE is not set
+
+# Przezroczyste huge pages tylko na życzenie (madvise): mniej skoków opóźnień i rozdęcia pamięci na desktopie.
+# CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS is not set
+CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
+# CONFIG_TRANSPARENT_HUGEPAGE_NEVER is not set
+
+# ── Planista ──
+# Autogroup: zadania z różnych sesji/terminali dostają sprawiedliwy czas CPU — płynniejszy desktop pod obciążeniem (make -j).
+CONFIG_SCHED_AUTOGROUP=y
+
+# ── Rozruch ──
+# Obraz jądra kompresowany zstd: szybsza dekompresja przy starcie niż gzip (wymaga zstd przy budowie).
+# CONFIG_KERNEL_GZIP is not set
+CONFIG_KERNEL_ZSTD=y
