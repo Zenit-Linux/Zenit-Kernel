@@ -1,0 +1,157 @@
+namespace Series;
+
+import Std.Os;
+import Std.Sh;
+import ./Common;
+
+##
+ * Zenit-Kernel — własne patche. Plik patches/series (kolejność = kolejność nakładania):
+ *
+ *     0001-nazwa.patch            # komentarz
+ *     ?0002-opcjonalny.patch      # „?” = opcjonalny: gdy się nie nakłada, jest pomijany z ostrzeżeniem
+ *     0003-inny-poziom.patch -p0  # własny poziom -p (domyślnie -p1)
+ *
+ * Każdy patch jest najpierw sprawdzany `patch --dry-run` na bieżącym stanie drzewa (czyli po poprzednich patchach),
+ * dopiero potem nakładany. Wymagany patch, który się nie nakłada, przerywa budowę z fragmentem raportu `patch`.
+##
+
+func safeName($f) {
+    if ($f === "" || starts_with($f, "/") || contains($f, "..")) { return false; }
+    return ends_with($f, ".patch") || ends_with($f, ".diff");
+}
+
+func parse($text) {
+    $res = [];
+    $no = 0;
+    foreach (Sh.textLines($text) as $raw) {
+        $no++;
+        $l = $raw;
+        $h = index_of($l, "#");
+        if ($h >= 0) { $l = substr($l, 0, $h); }
+        $l = trim($l);
+        if ($l === "") { continue; }
+        $optional = false;
+        if (starts_with($l, "?")) {
+            $optional = true;
+            $l = trim(substr($l, 1));
+        }
+        $f = Sh.fields($l);
+        if (count($f) === 0) { continue; }
+        if (!safeName($f[0])) { throw new Exception("series:" . $no . ": niedozwolona nazwa patcha: " . $f[0] . " (oczekiwano pliku *.patch lub *.diff w katalogu patches)"); }
+        $strip = 1;
+        for ($i = 1; $i < count($f); $i++) {
+            if (starts_with($f[$i], "-p") && strlen($f[$i]) > 2) {
+                $strip = intval(substr($f[$i], 2));
+            } else {
+                throw new Exception("series:" . $no . ": nierozpoznany argument: " . $f[$i]);
+            }
+        }
+        $res[] = ["file" => $f[0], "optional" => $optional, "strip" => $strip, "line" => $no];
+    }
+    return $res;
+}
+
+func dir($cfg) { return Common.path($cfg, Common.get($cfg, "patches.dir")); }
+
+func load($cfg) {
+    $f = dir($cfg) . "/series";
+    if (!Os.isFile($f)) { return []; }
+    return parse(Os.readFile($f));
+}
+
+func patchArgs($tree, $p, $file, $fuzz, $dryRun) {
+    $a = ["-d", $tree, "-p" . $p["strip"], "-F" . $fuzz, "-f", "-N", "--no-backup-if-mismatch"];
+    if ($dryRun) { $a[] = "--dry-run"; }
+    $a[] = "-i";
+    $a[] = $file;
+    return $a;
+}
+
+func tailLines($text, $n) {
+    $l = Sh.textLines($text);
+    $c = count($l);
+    return join($c <= $n ? $l : array_slice($l, $c - $n), "\n");
+}
+
+##
+ * Nakłada serię na drzewo. Zwraca ["applied" => [nazwy], "skipped" => [nazwy]].
+##
+func apply($cfg, $tree) {
+    $series = load($cfg);
+    $applied = [];
+    $skipped = [];
+    $base = dir($cfg);
+    $fuzz = Common.get($cfg, "patches.fuzz", 0);
+    if (count($series) === 0) {
+        Common.info("seria własnych patchy jest pusta (patches/series)");
+        return ["applied" => $applied, "skipped" => $skipped];
+    }
+    foreach ($series as $p) {
+        $file = $base . "/" . $p["file"];
+        if (!Os.isFile($file)) {
+            if ($p["optional"]) { Common.warn("brak opcjonalnego patcha " . $p["file"] . " — pomijam"); $skipped[] = $p["file"]; continue; }
+            throw new Exception("series:" . $p["line"] . ": brak pliku " . $file);
+        }
+        if (Common.dry()) {
+            Common.cmd("patch", patchArgs($tree, $p, $file, $fuzz, false));
+            $applied[] = $p["file"];
+            continue;
+        }
+        $chk = Common.cap("patch", patchArgs($tree, $p, $file, $fuzz, true));
+        if ($chk["status"] !== 0) {
+            if ($p["optional"]) {
+                Common.warn("opcjonalny patch " . $p["file"] . " nie nakłada się na tę wersję jądra — pomijam");
+                $skipped[] = $p["file"];
+                continue;
+            }
+            throw new Exception("patch " . $p["file"] . " nie nakłada się na drzewo:\n" . tailLines($chk["stdout"] . $chk["stderr"], 20) .
+                "\nPopraw patch (scripts/patch.zsharp new/save) albo oznacz go jako opcjonalny („?” w patches/series).");
+        }
+        Common.must("patch", patchArgs($tree, $p, $file, $fuzz, false), ["quiet" => true]);
+        Common.info("patch: " . $p["file"]);
+        $applied[] = $p["file"];
+    }
+    return ["applied" => $applied, "skipped" => $skipped];
+}
+
+##
+ * Skróty sha256 plików serii (do odcisku wejść i manifestu): lista ["file","sha256"], najpierw sam plik series.
+##
+func hashes($cfg) {
+    $res = [];
+    $f = dir($cfg) . "/series";
+    if (!Os.isFile($f)) { return $res; }
+    $res[] = ["file" => "series", "sha256" => Common.sha256File($f)];
+    foreach (load($cfg) as $p) {
+        $pf = dir($cfg) . "/" . $p["file"];
+        $res[] = ["file" => $p["file"], "sha256" => Os.isFile($pf) ? Common.sha256File($pf) : "(brak)"];
+    }
+    return $res;
+}
+
+##
+ * Następny numer patcha (0001, 0002, …) na podstawie nazw w katalogu patches.
+##
+func nextNumber($cfg) {
+    $max = 0;
+    if (Os.isDir(dir($cfg))) {
+        foreach (Os.list(dir($cfg)) as $n) {
+            if (strlen($n) >= 5 && is_digit(substr($n, 0, 1)) && is_digit(substr($n, 1, 1)) && is_digit(substr($n, 2, 1)) && is_digit(substr($n, 3, 1)) && substr($n, 4, 1) === "-") {
+                $v = intval(substr($n, 0, 4));
+                if ($v > $max) { $max = $v; }
+            }
+        }
+    }
+    return pad_left(strval($max + 1), 4, "0");
+}
+
+func slug($name) {
+    $out = "";
+    $prev = "";
+    foreach (chars(lower($name)) as $c) {
+        if (is_alnum($c) && ord($c) < 128) { $out = $out . $c; $prev = $c; }
+        else if ($prev !== "-" && $out !== "") { $out = $out . "-"; $prev = "-"; }
+    }
+    while (ends_with($out, "-")) { $out = substr($out, 0, strlen($out) - 1); }
+    return $out;
+}
