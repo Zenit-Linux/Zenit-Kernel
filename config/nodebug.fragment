@@ -1,0 +1,10 @@
+# Zenit-Kernel — bez informacji debugowych (opcjonalny: dodaj do kernel.fragments w config.toml).
+# Skraca budowę i zmniejsza zajęte miejsce mniej więcej o połowę.
+# KOSZT: znika BTF (CONFIG_DEBUG_INFO_BTF), a wraz z nim funkcje zależne od BTF: narzędzia eBPF z CO-RE (bpftrace, bcc),
+# sched_ext (CONFIG_SCHED_CLASS_EXT). Jeśli ich nie używasz, to bezpieczna oszczędność.
+CONFIG_DEBUG_INFO_NONE=y
+# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+# CONFIG_DEBUG_INFO_DWARF4 is not set
+# CONFIG_DEBUG_INFO_DWARF5 is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_BTF_MODULES is not set
