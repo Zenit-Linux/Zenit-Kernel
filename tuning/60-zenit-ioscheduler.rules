@@ -1,0 +1,5 @@
+# Zenit-Kernel — harmonogram I/O dobrany do typu nośnika (instalowane do /etc/udev/rules.d/).
+# HDD i karty SD/eMMC: BFQ (sprawiedliwość i niskie opóźnienia interaktywne), dyski SSD SATA: mq-deadline, NVMe: none.
+ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
