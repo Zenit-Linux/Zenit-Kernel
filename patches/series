@@ -1,0 +1,8 @@
+# Zenit-Kernel — seria własnych patchy nakładanych po łatkach SUSE (kolejność = kolejność nakładania).
+#
+#   0001-nazwa.patch            # komentarz
+#   ?0002-opcjonalny.patch      # „?” = opcjonalny: gdy się nie nakłada, jest pomijany z ostrzeżeniem
+#   0003-inny.patch -p0         # własny poziom -p (domyślnie -p1)
+#
+# Jak dodać patch:   zsi scripts/patch.zsharp new  →  edytuj pliki w ~/.cache/zenit-kernel/tree  →  zsi scripts/patch.zsharp save "nazwa" -m "opis"
+# Seria jest na razie pusta: patrz patches/README.md.
