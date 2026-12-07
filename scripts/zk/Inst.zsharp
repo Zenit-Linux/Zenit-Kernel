@@ -1,0 +1,249 @@
+namespace Inst;
+
+import Std.Os;
+import Std.Sh;
+import Std.Json;
+import Std.Suse;
+import ../zk/Common;
+
+##
+ * Zenit-Kernel — instalacja/usuwanie/lista/czyszczenie zbudowanych jąder w systemie.
+ * Zasady bezpieczeństwa:
+ *   • jądro instaluje się OBOK istniejących (nazwa z końcówką -zenit); nie nadpisuje i nie usuwa działającego jądra,
+ *   • przed instalacją (openSUSE + snapper) powstaje migawka,
+ *   • initrd domyślnie „generic” (dracut --no-hostonly): zawiera sterowniki dysków/USB/systemów plików, więc system
+ *     wstaje także po przeniesieniu dysku do innego komputera,
+ *   • przy włączonym Secure Boot niepodpisane jądro jest odrzucane (chyba że --force),
+ *   • usuwanie czyta listę plików z /var/lib/zenit-kernel/KREL.files i dotyka wyłącznie boot/, usr/lib/modules/, var/lib/zenit-kernel/.
+##
+
+func stateDir() { return "/var/lib/zenit-kernel"; }
+
+func tarFlag($tar) {
+    if (ends_with($tar, ".zst")) { return "--zstd"; }
+    if (ends_with($tar, ".xz")) { return "-J"; }
+    if (ends_with($tar, ".gz")) { return "-z"; }
+    return "";
+}
+
+func tarArgs($tar, $rest) {
+    $a = [];
+    $f = tarFlag($tar);
+    if ($f !== "") { $a[] = $f; }
+    foreach ($rest as $r) { $a[] = $r; }
+    return $a;
+}
+
+##
+ * Manifest z archiwum (bez rozpakowywania całości): KREL.json w var/lib/zenit-kernel.
+##
+func readManifest($tar) {
+    $l = Common.cap("tar", tarArgs($tar, ["-tf", $tar]));
+    if ($l["status"] !== 0) { throw new Exception("nie można odczytać archiwum " . $tar . ": " . trim($l["stderr"])); }
+    $member = null;
+    foreach (Sh.textLines($l["stdout"]) as $n) {
+        if (contains($n, "var/lib/zenit-kernel/") && ends_with($n, ".json")) { $member = $n; break; }
+    }
+    if ($member === null) { throw new Exception("to nie jest archiwum Zenit-Kernel (brak manifestu .json): " . $tar); }
+    $r = Common.cap("tar", tarArgs($tar, ["-xOf", $tar, $member]));
+    if ($r["status"] !== 0) { throw new Exception("nie można odczytać manifestu: " . trim($r["stderr"])); }
+    return Json.decode($r["stdout"]);
+}
+
+##
+ * Najnowsze archiwum w katalogu out (po czasie modyfikacji) albo null.
+##
+func latestTarball($cfg) {
+    $out = Common.outDir($cfg);
+    if (!Os.isDir($out)) { return null; }
+    $best = null;
+    $bestTime = -1;
+    foreach (Os.list($out) as $n) {
+        if (starts_with($n, "zenit-kernel-") && (ends_with($n, ".tar.zst") || ends_with($n, ".tar.xz"))) {
+            $s = File.stat($out . "/" . $n);
+            if ($s !== null && $s["mtime"] > $bestTime) { $bestTime = $s["mtime"]; $best = $out . "/" . $n; }
+        }
+    }
+    return $best;
+}
+
+func secureBootEnabled() {
+    if (!Common.have("mokutil")) { return false; }
+    $r = Sh.run("mokutil", ["--sb-state"]);
+    return contains($r["stdout"] . $r["stderr"], "SecureBoot enabled");
+}
+
+func installedKrels() {
+    $res = [];
+    if (!Os.isDir(stateDir())) { return $res; }
+    foreach (sort(Os.list(stateDir())) as $n) {
+        if (ends_with($n, ".json")) {
+            try {
+                $m = Json.decode(Os.readFile(stateDir() . "/" . $n));
+                if (is_array($m) && has_key($m, "krel")) { $res[] = $m; }
+            } catch (Exception $e) { continue; }
+        }
+    }
+    return usort($res, fn($a, $b) => $a["built"] === $b["built"] ? 0 : ($a["built"] < $b["built"] ? -1 : 1));
+}
+
+# ───────────────────────── bootloader ─────────────────────────
+
+func grubCfgPath() {
+    foreach (["/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"] as $p) { if (Os.isFile($p)) { return $p; } }
+    return "/boot/grub2/grub.cfg";
+}
+
+##
+ * Odświeża menu rozruchu po dodaniu/usunięciu jądra, zgodnie z install.bootloader.
+##
+func refreshBoot($cfg, $verb, $krel) {
+    $b = Common.get($cfg, "install.bootloader");
+    if ($b === "none") {
+        Common.warn("install.bootloader = none — menu rozruchu NIE zostało odświeżone");
+        return null;
+    }
+    if ($b === "grub2-mkconfig") {
+        $prog = Common.have("grub2-mkconfig") ? "grub2-mkconfig" : "grub-mkconfig";
+        Common.must($prog, ["-o", grubCfgPath()], ["root" => true]);
+        return null;
+    }
+    if ($b === "update-bootloader") {
+        Common.must("update-bootloader", ["--refresh"], ["root" => true]);
+        return null;
+    }
+    if ($verb === "add") { Common.must("kernel-install", ["add", $krel, "/boot/vmlinuz-" . $krel], ["root" => true]); }
+    else { Common.must("kernel-install", ["remove", $krel], ["root" => true]); }
+    return null;
+}
+
+func makeInitrd($cfg, $krel) {
+    $mode = Common.get($cfg, "install.initrd");
+    if ($mode === "none") { return null; }
+    $a = ["--force", $mode === "generic" ? "--no-hostonly" : "--hostonly"];
+    if ($mode === "generic") { $a[] = "--no-hostonly-cmdline"; }
+    foreach (["--kver", $krel, "/boot/initrd-" . $krel] as $x) { $a[] = $x; }
+    Common.must("dracut", $a, ["root" => true]);
+    return null;
+}
+
+func installTuning($cfg) {
+    $dir = Common.path($cfg, "tuning");
+    $map = ["90-zenit.conf" => "/etc/sysctl.d/90-zenit.conf", "60-zenit-ioscheduler.rules" => "/etc/udev/rules.d/60-zenit-ioscheduler.rules"];
+    foreach ($map as $src => $dst) {
+        if (!Os.isFile($dir . "/" . $src)) { Common.warn("brak " . $dir . "/" . $src); continue; }
+        Common.must("install", ["-D", "-m", "0644", $dir . "/" . $src, $dst], ["root" => true]);
+    }
+    Common.info("dostrojenie zainstalowane (sysctl od następnego startu; reguły udev po `udevadm control --reload`)");
+    return null;
+}
+
+# ───────────────────────── instalacja ─────────────────────────
+
+##
+ * $opts: "force" => bool, "snapshot" => bool|null (null = z configu), "tuning" => bool|null.
+##
+func install($cfg, $tar, $opts = []) {
+    $force = ($opts["force"] ?? false) === true;
+    if (!Os.isFile($tar)) { throw new Exception("brak archiwum: " . $tar); }
+    $m = readManifest($tar);
+    $krel = $m["krel"];
+    Common.step("instalacja jądra " . $krel);
+    if (!Sh.isRoot() && !Common.have("sudo")) { throw new Exception("potrzebne uprawnienia root: uruchom jako root albo zainstaluj sudo"); }
+    if ($krel === Common.running()) { throw new Exception("jądro " . $krel . " jest właśnie uruchomione — nie nadpisuję działającego jądra. Zmień kernel.localversion albo zrestartuj do innego jądra."); }
+    if (Os.isFile(stateDir() . "/" . $krel . ".files") && !$force) { throw new Exception($krel . " jest już zainstalowane (użyj --force, aby zainstalować ponownie)"); }
+    if (secureBootEnabled() && ($m["signed"] ?? false) !== true && !$force) {
+        throw new Exception("Secure Boot jest włączony, a to jądro nie jest podpisane — nie uruchomi się. " .
+            "Ustaw sign.key/sign.cert (klucz zarejestrowany w MOK) i zbuduj ponownie albo wyłącz Secure Boot. (--force pomija ten test)");
+    }
+    $free = Common.freeKb("/boot");
+    if ($free >= 0 && $free < 200 * 1024 && !$force) { throw new Exception("za mało miejsca w /boot: " . intval($free / 1024) . " MiB (potrzeba ok. 200 MiB)"); }
+
+    $snap = ($opts["snapshot"] ?? null);
+    if ($snap === null) { $snap = Common.get($cfg, "install.snapshot") === true; }
+    if ($snap && Common.have("snapper") && Suse.isSuse() && !Common.dry()) {
+        try {
+            $n = Suse.snapshotCreate("zenit-kernel: przed instalacją " . $krel, ["cleanup" => "number"]);
+            Common.ok("migawka snapper #" . $n);
+        } catch (Exception $e) {
+            Common.warn("nie udało się utworzyć migawki snapper: " . $e->getMessage());
+        }
+    }
+
+    Common.must("tar", tarArgs($tar, ["-xpf", $tar, "-C", "/", "--keep-directory-symlink", "--no-overwrite-dir"]), ["root" => true]);
+    Common.must("depmod", ["-a", $krel], ["root" => true]);
+    makeInitrd($cfg, $krel);
+    refreshBoot($cfg, "add", $krel);
+    $tune = ($opts["tuning"] ?? null);
+    if ($tune === null) { $tune = Common.get($cfg, "install.tuning") === true; }
+    if ($tune) { installTuning($cfg); }
+    Common.ok("zainstalowano " . $krel . ". Zrestartuj komputer i wybierz to jądro w menu rozruchu (poprzednie jądra zostają).");
+    return $krel;
+}
+
+##
+ * Instalacja pakietu RPM (zbudowanego etapem rpm) przez zypper; skrypty %post pakietu robią depmod, initrd i menu rozruchu.
+##
+func installRpm($rpm) {
+    if (!Os.isFile($rpm)) { throw new Exception("brak pliku: " . $rpm); }
+    if (!Common.have("zypper")) { throw new Exception("brak zypper — pakiet RPM instaluje się na openSUSE"); }
+    Common.step("instalacja pakietu " . $rpm);
+    Common.must("zypper", ["--non-interactive", "install", "--allow-unsigned-rpm", $rpm], ["root" => true]);
+    Common.ok("zainstalowano. Zrestartuj komputer i wybierz jądro w menu rozruchu.");
+    return null;
+}
+
+# ───────────────────────── usuwanie ─────────────────────────
+
+func allowedPath($rel) {
+    if (contains($rel, "..") || starts_with($rel, "/") || $rel === "") { return false; }
+    return starts_with($rel, "boot/") || starts_with($rel, "usr/lib/modules/") || starts_with($rel, "var/lib/zenit-kernel/");
+}
+
+func remove($cfg, $krel, $opts = []) {
+    if ($krel === Common.running()) { throw new Exception("nie usuwam działającego jądra (" . $krel . ")"); }
+    $listFile = stateDir() . "/" . $krel . ".files";
+    if (!Os.isFile($listFile)) { throw new Exception("brak listy plików " . $listFile . " — jądro nie zostało zainstalowane przez Zenit-Kernel"); }
+    Common.step("usuwanie jądra " . $krel);
+    $paths = [];
+    foreach (Sh.textLines(Os.readFile($listFile)) as $rel) {
+        if (!allowedPath($rel)) { Common.warn("pomijam podejrzany wpis na liście: " . $rel); continue; }
+        $paths[] = "/" . $rel;
+    }
+    $paths[] = "/boot/initrd-" . $krel;
+    $chunk = [];
+    foreach ($paths as $p) {
+        $chunk[] = $p;
+        if (count($chunk) >= 100) { Common.must("rm", array_with_flag("-f", $chunk), ["root" => true, "quiet" => true]); $chunk = []; }
+    }
+    if (count($chunk) > 0) { Common.must("rm", array_with_flag("-f", $chunk), ["root" => true, "quiet" => true]); }
+    Common.must("rm", ["-rf", "/usr/lib/modules/" . $krel], ["root" => true]);
+    refreshBoot($cfg, "remove", $krel);
+    Common.ok("usunięto " . $krel);
+    return null;
+}
+
+func array_with_flag($flag, $items) {
+    $a = [$flag, "--"];
+    foreach ($items as $i) { $a[] = $i; }
+    return $a;
+}
+
+##
+ * Zostawia $keep najnowszych jąder Zenit (oraz zawsze działające); resztę usuwa. Zwraca listę usuniętych.
+##
+func prune($cfg, $keep) {
+    $all = installedKrels();
+    $n = count($all);
+    $removed = [];
+    $running = Common.running();
+    $idx = $n - 1;
+    $kept = 0;
+    while ($idx >= 0) {
+        $k = $all[$idx]["krel"];
+        if ($kept < $keep || $k === $running) { $kept++; }
+        else { remove($cfg, $k); $removed[] = $k; }
+        $idx--;
+    }
+    return $removed;
+}
