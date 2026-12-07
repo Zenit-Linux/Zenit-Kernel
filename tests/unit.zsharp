@@ -1,0 +1,136 @@
+#!/usr/bin/env zsi
+##
+ * Testy Zenit-Kernel: jednostkowe (Kconf, Series, Ksrc, Common) oraz integracyjne na atrapie kernel-source i atrapie drzewa
+ * (cały potok deps→package bez kompilowania prawdziwego jądra, plus instalator w trybie próbnym).
+ * Użycie: zsi tests/run.zsharp          Kod wyjścia: 0 = wszystko przeszło.
+##
+import Std.Os;
+import Std.Sh;
+import Std.Json;
+import ../scripts/zk/Common;
+import ../scripts/zk/Kconf;
+import ../scripts/zk/Series;
+import ../scripts/zk/Ksrc;
+import ../scripts/zk/Rpm;
+import ./Fixtures;
+
+class T { public static $fail = 0; public static $n = 0; }
+
+func check($name, $cond) {
+    T.n = T.n + 1;
+    if ($cond) { echo "ok   " . $name; } else { echo "FAIL " . $name; T.fail = T.fail + 1; }
+}
+
+func unitKconf() {
+    $frag = Kconf.parseFragment("# komentarz\nCONFIG_A=y\n\n# CONFIG_B is not set\nCONFIG_C=\"x y\"\nCONFIG_N=250\n");
+    check("fragment: 4 wpisy", count($frag) === 4);
+    check("fragment: not set => n", $frag[1]["sym"] === "B" && $frag[1]["value"] === "n");
+    check("fragment: string", $frag[2]["value"] === "\"x y\"");
+    $threw = false;
+    try { Kconf.parseFragment("śmieci\n"); } catch (Exception $e) { $threw = contains($e->getMessage(), ":1:"); }
+    check("fragment: zła linia => wyjątek z numerem", $threw);
+
+    $base = "# header\nCONFIG_A=m\n# CONFIG_B is not set\nCONFIG_KEEP=y\nCONFIG_C=\"old\"\n";
+    $m = Kconf.merge($base, [["sym" => "A", "value" => "y"], ["sym" => "B", "value" => "y"], ["sym" => "NEW", "value" => "n"], ["sym" => "C", "value" => "\"new\""]]);
+    $p = Kconf.parseConfig($m["text"]);
+    check("merge: zastąpiono w miejscu", $p["A"] === "y" && $p["B"] === "y" && $p["C"] === "\"new\"" && $p["KEEP"] === "y");
+    check("merge: nowy symbol dopisany", $m["appended"][0] === "NEW" && $p["NEW"] === "n");
+    check("merge: bez duplikatów", count(Sh.grep("CONFIG_A", $m["text"])) === 1);
+    $m2 = Kconf.merge($base, [["sym" => "A", "value" => "m"], ["sym" => "A", "value" => "y"]]);
+    check("merge: ostatni wpis wygrywa", Kconf.parseConfig($m2["text"])["A"] === "y");
+
+    $final = "CONFIG_A=y\n# CONFIG_B is not set\nCONFIG_M=y\n";
+    $v = Kconf.verify([["sym" => "A", "value" => "y"], ["sym" => "B", "value" => "y"], ["sym" => "ZZ", "value" => "y"], ["sym" => "GONE", "value" => "n"], ["sym" => "M", "value" => "m"]], $final);
+    $kinds = [];
+    foreach ($v as $x) { $kinds[$x["sym"]] = $x["kind"]; }
+    check("verify: differs", ($kinds["B"] ?? "") === "differs");
+    check("verify: absent", ($kinds["ZZ"] ?? "") === "absent");
+    check("verify: promoted", ($kinds["M"] ?? "") === "promoted");
+    check("verify: spełnione i n/brak pomijane", !has_key($kinds, "A") && !has_key($kinds, "GONE"));
+    check("required: brakujące", Kconf.missingRequired(["A", "B", "Q"], $final) === ["B", "Q"]);
+    check("forbidden: obecne", Kconf.presentForbidden(["A", "B"], $final) === ["A"]);
+    $d = Kconf.diff("CONFIG_A=y\nCONFIG_B=m\n", "CONFIG_A=y\nCONFIG_B=y\nCONFIG_C=y\n");
+    check("diff", count($d) === 2 && $d[0]["sym"] === "B" && $d[1]["old"] === "(brak)");
+}
+
+func unitSeries() {
+    $s = Series.parse("# c\n0001-a.patch   # opis\n?0002-b.patch -p0\n\n0003-c.diff\n");
+    check("series: 3 wpisy", count($s) === 3);
+    check("series: opcjonalny i -p0", $s[1]["optional"] === true && $s[1]["strip"] === 0 && $s[0]["strip"] === 1);
+    $bad = false;
+    try { Series.parse("../x.patch\n"); } catch (Exception $e) { $bad = true; }
+    check("series: ścieżka z .. odrzucona", $bad);
+    $bad = false;
+    try { Series.parse("a.txt\n"); } catch (Exception $e) { $bad = true; }
+    check("series: złe rozszerzenie odrzucone", $bad);
+    check("slug", Series.slug("Szybszy  scheduler!!") === "szybszy-scheduler");
+}
+
+func unitRpm() {
+    check("rpmVersion: -zenit", Rpm.rpmVersion("7.3.7-zenit", "-zenit") === "7.3.7");
+    check("rpmVersion: rc", Rpm.rpmVersion("7.4-rc5-zenit", "-zenit") === "7.4~rc5");
+    check("rpmRelease", Rpm.rpmRelease("2026-12-06T13:27:28Z") === "202612061327");
+    $spec = Rpm.specText(["krel" => "7.3.7-zenit", "localversion" => "-zenit", "built" => "2026-12-06T13:27:28Z", "srcversion" => "7.3",
+        "commit" => "0123456789abcdef", "bootloader" => "grub2-mkconfig", "initrd" => "generic"]);
+    check("spec: nazwa, wersja, multiversion", contains($spec, "Name:           kernel-zenit") && contains($spec, "Version:        7.3.7") && contains($spec, "Provides:       multiversion(kernel)"));
+    check("spec: pliki i ghost initrd", contains($spec, "/usr/lib/modules/7.3.7-zenit") && contains($spec, "%ghost /boot/initrd-7.3.7-zenit"));
+    check("spec: scriptlety (depmod, dracut generyczny, grub)", contains($spec, "depmod -a 7.3.7-zenit") && contains($spec, "--no-hostonly") && contains($spec, "grub2-mkconfig"));
+    $none = Rpm.specText(["krel" => "1-x", "localversion" => "-x", "built" => "", "srcversion" => "1", "commit" => "0123456789abcdef", "bootloader" => "none", "initrd" => "none"]);
+    check("spec: initrd=none bez dracut", !contains($none, "dracut --force") && !contains($none, "Requires(post): dracut"));
+}
+
+func unitMisc() {
+    $u = Ksrc.tarballUrls("https://cdn.kernel.org/pub/linux/kernel", "7.3");
+    check("url tarballa", $u["tar"] === "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz");
+    check("url podpisu", ends_with($u["sign"], "/linux-7.3.tar.sign"));
+    check("isRelease", Ksrc.isRelease("7.3") && Ksrc.isRelease("6.19.2") && !Ksrc.isRelease("7.4-rc5"));
+    check("SRCVERSION", Ksrc.parseSrcVersion("A=1\nSRCVERSION=7.3\nX=2\n") === "7.3");
+    check("deepMerge", Common.deepMerge(["a" => ["x" => 1, "y" => 2], "l" => [1, 2]], ["a" => ["y" => 9], "l" => [3]]) === ["a" => ["x" => 1, "y" => 9], "l" => [3]]);
+    check("setPath/get", Common.get(Common.setPath([], "a.b.c", 5), "a.b.c") === 5);
+    check("parseScalar", Common.parseScalar("true") === true && Common.parseScalar("42") === 42 && Common.parseScalar("x") === "x");
+    $cfg = Common.deepMerge(Common.defaults(), []);
+    $cfg["_root"] = "/r";
+    check("path względna/bezwzględna", Common.path($cfg, "out") === "/r/out" && Common.path($cfg, "/abs/x") === "/abs/x");
+}
+
+func integration() {
+    $t = Os.mkdtemp("zk-test-");
+    try {
+        $ks = Fixtures.writeFixtures($t);
+        Os.writeFile($t . "/series", "0001-x.patch\n");
+        Os.writeFile($t . "/patches/series", "0001-x.patch\n?0002-bad.patch\n");
+        $cfg = Common.load(null, [
+            "source.repo=" . $ks, "source.kernel_mirror=file://" . $t . "/mirror", "build.work_dir=" . $t . "/work",
+            "build.out_dir=" . $t . "/out", "patches.dir=" . $t . "/patches", "build.min_free_gib=0", "build.ccache=false", "build.nice=0", "build.jobs=1"
+        ]);
+        $ctx = Ksrc.sync($cfg, true);
+        check("sync: SRCVERSION z rpm/config.sh", $ctx["srcversion"] === "7.3" && strlen($ctx["commit"]) === 40);
+        Ksrc.fetchTarball($cfg, "7.3");
+        check("tarball pobrany (file://)", Os.isFile(Common.tarDir($cfg) . "/linux-7.3.tar.xz") && Os.isFile(Common.tarDir($cfg) . "/linux-7.3.tar.sign"));
+        Ksrc.expandTree($cfg);
+        check("expandTree: drzewo i .config", Os.isFile(Common.treeDir($cfg) . "/Makefile") && Os.isFile(Common.treeDir($cfg) . "/.config"));
+        $r = Series.apply($cfg, Common.treeDir($cfg));
+        check("series: patch nałożony, opcjonalny zły pominięty", $r["applied"] === ["0001-x.patch"] && $r["skipped"] === ["0002-bad.patch"]);
+        check("patch zmienił plik", contains(Os.readFile(Common.treeDir($cfg) . "/kernel/sched.c"), "x = 2"));
+        Os.writeFile($t . "/patches/series", "0001-x.patch\n0002-bad.patch\n");
+        Ksrc.expandTree($cfg);
+        $thrown = false;
+        try { Series.apply($cfg, Common.treeDir($cfg)); } catch (Exception $e) { $thrown = contains($e->getMessage(), "0002-bad.patch"); }
+        check("series: wymagany zły patch przerywa", $thrown);
+        Os.writeFile($t . "/patches/series", "0001-x.patch\n?0002-bad.patch\n");
+
+    } finally {
+        Os.removeAll($t);
+    }
+}
+
+func main() {
+    unitKconf();
+    unitSeries();
+    unitRpm();
+    unitMisc();
+    integration();
+    echo "";
+    echo T.n . " testów, błędów: " . T.fail;
+    return T.fail === 0 ? 0 : 1;
+}
