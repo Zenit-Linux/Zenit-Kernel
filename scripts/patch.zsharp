@@ -1,0 +1,83 @@
+#!/usr/bin/env zsi
+##
+ * Zenit-Kernel — pomocnik do własnych patchy (zob. patches/README.md).
+ *
+ *   zsi scripts/patch.zsharp list                       seria patchy
+ *   zsi scripts/patch.zsharp new                        git-baseline w work/tree (po: build.zsharp --until tree)
+ *   zsi scripts/patch.zsharp save NAZWA -m "opis"       zapisz zmiany z drzewa jako patches/NNNN-nazwa.patch + wpis w series
+##
+import Std.Args;
+import Std.Os;
+import Std.Sh;
+import ./zk/Common;
+import ./zk/Series;
+
+func spec() {
+    return ["name" => "patch.zsharp", "version" => "0.1.0", "positional" => "list | new | save NAZWA",
+        "summary" => "Tworzenie własnych patchy z edycji drzewa jądra.",
+        "options" => [
+            ["long" => "message", "short" => "m", "value" => "OPIS", "help" => "opis patcha (nagłówek)"],
+            ["long" => "config", "short" => "c", "value" => "PLIK", "help" => "plik konfiguracji"]
+        ]];
+}
+
+func git($tree, $args) {
+    $full = ["-C", $tree, "-c", "user.name=zenit", "-c", "user.email=zenit@localhost", "-c", "gc.auto=0"];
+    foreach ($args as $x) { $full[] = $x; }
+    return Sh.run("git", $full);
+}
+
+func requireTree($cfg) {
+    $t = Common.treeDir($cfg);
+    if (!Os.isFile($t . "/Makefile")) { throw new Exception("brak drzewa w " . $t . " — uruchom: zsi scripts/build.zsharp --until tree"); }
+    return $t;
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho($e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"] || count($a["args"]) === 0) { echo Args.usage(spec()); return $a["help"] ? 0 : 2; }
+    $cmd = $a["args"][0];
+    try {
+        $cfg = Common.load($a["opts"]["config"] ?? null, []);
+        if ($cmd === "list") {
+            foreach (Series.load($cfg) as $p) { echo ($p["optional"] ? "? " : "  ") . $p["file"] . ($p["strip"] !== 1 ? " -p" . $p["strip"] : ""); }
+            return 0;
+        }
+        $tree = requireTree($cfg);
+        if ($cmd === "new") {
+            if (Os.isDir($tree . "/vmlinux") || Os.isFile($tree . "/vmlinux")) { Common.warn("drzewo było kompilowane — artefakty zaśmiecą git status; lepiej: build.zsharp --until tree --fresh"); }
+            if (Os.isDir($tree . "/.git")) { Common.info("baseline już istnieje: git -C " . $tree . " log"); return 0; }
+            Common.info("tworzenie baseline git (ok. minuty)");
+            Common.must("git", ["-C", $tree, "init", "-q"]);
+            Sh.check(git($tree, ["add", "-A"]), "git add");
+            Sh.check(git($tree, ["commit", "-q", "-m", "baseline"]), "git commit");
+            Common.ok("gotowe. Edytuj pliki w " . $tree . ", potem: zsi scripts/patch.zsharp save NAZWA -m \"opis\"");
+            return 0;
+        }
+        if ($cmd === "save") {
+            if (count($a["args"]) < 2) { eecho("save wymaga nazwy"); return 2; }
+            $slug = Series.slug($a["args"][1]);
+            if ($slug === "") { throw new Exception("nazwa patcha nie zawiera liter ani cyfr ASCII"); }
+            $msg = $a["opts"]["message"] ?? $a["args"][1];
+            if (!Os.isDir($tree . "/.git")) { throw new Exception("brak baseline — najpierw: zsi scripts/patch.zsharp new"); }
+            Sh.check(git($tree, ["add", "-A"]), "git add");
+            $d = Sh.check(git($tree, ["diff", "--cached", "--no-color", "--no-ext-diff"]), "git diff");
+            if (trim($d["stdout"]) === "") { throw new Exception("brak zmian względem baseline"); }
+            $name = Series.nextNumber($cfg) . "-" . $slug . ".patch";
+            $dir = Series.dir($cfg);
+            Common.mkdirs($dir);
+            $hdr = "Subject: " . $msg . "\nPatch-License: GPL-2.0-only\n\n---\n";
+            Os.writeFile($dir . "/" . $name, $hdr . $d["stdout"]);
+            Os.appendFile($dir . "/series", $name . "   # " . $msg . "\n");
+            Sh.check(git($tree, ["commit", "-q", "-m", $msg]), "git commit");
+            Common.ok("zapisano patches/" . $name . " i dopisano do series");
+            return 0;
+        }
+        eecho("nieznane polecenie: " . $cmd);
+        return 2;
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+}
