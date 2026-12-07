@@ -1,0 +1,7 @@
+[package]
+name = "Zenit-Kernel"
+version = "0.1.0"
+kind = "bin"
+entry = "scripts/build.zsharp"
+description = "Skrypty w Z# do budowy jądra openSUSE ze źródeł z własnymi patchami i configiem Zenit Linux"
+license = "Apache-2.0"
