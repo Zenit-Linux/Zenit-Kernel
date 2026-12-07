@@ -1,1 +1,68 @@
+#!/usr/bin/env zsi
+##
+ * Zenit-Kernel — budowa jądra z źródeł openSUSE (kernel-source) z naszymi patchami i fragmentami configu.
+ *
+ *   zsi scripts/build.zsharp                       pełna budowa => out/zenit-kernel-<wersja>.tar.zst
+ *   zsi scripts/build.zsharp --rpm                 dodatkowo pakiet RPM (out/kernel-zenit-*.rpm; wymaga rpm-build)
+ *   zsi scripts/build.zsharp --install-deps        najpierw doinstaluj brakujące pakiety (zypper, wymaga sudo)
+ *   zsi scripts/build.zsharp --until tree          tylko przygotuj drzewo z patchami (np. do pisania własnych patchy)
+ *   zsi scripts/build.zsharp --from config         od nowa scal config i kompiluj (drzewo już jest)
+ *   zsi scripts/build.zsharp --only config -m      menuconfig po scaleniu fragmentów
+ *   zsi scripts/build.zsharp --dry-run             pokaż, co zostanie wykonane
+ * Budowanie jako zwykły użytkownik; sudo potrzebne tylko do --install-deps i do instalacji (scripts/install.zsharp).
+##
+import Std.Args;
+import Std.Sh;
+import ./zk/Common;
+import ./zk/Pipeline;
 
+func spec() {
+    $opts = Pipeline.commonOptions();
+    foreach ([
+        ["long" => "jobs", "short" => "j", "value" => "N", "type" => "int", "help" => "liczba zadań make (domyślnie: rdzenie, ale nie więcej niż pozwala RAM)"],
+        ["long" => "from", "value" => "ETAP", "default" => "deps", "help" => "pierwszy etap: " . join(Pipeline.stages(), ", ")],
+        ["long" => "until", "value" => "ETAP", "default" => "package", "help" => "ostatni etap"],
+        ["long" => "only", "value" => "ETAP", "help" => "tylko jeden etap"],
+        ["long" => "install-deps", "flag" => true, "help" => "doinstaluj brakujące pakiety przez zypper"],
+        ["long" => "rpm", "flag" => true, "help" => "po zbudowaniu spakuj też do RPM (etap rpm)"],
+        ["long" => "no-fetch", "flag" => true, "help" => "nie aktualizuj kernel-source z sieci"],
+        ["long" => "fresh", "flag" => true, "help" => "usuń drzewo i katalog stage przed etapem tree"],
+        ["long" => "menuconfig", "short" => "m", "flag" => true, "help" => "otwórz menuconfig po scaleniu fragmentów"]
+    ] as $o) { $opts[] = $o; }
+    return [
+        "name" => "build.zsharp", "version" => "0.1.0",
+        "summary" => "Buduje jądro Zenit (openSUSE kernel-source + własne patche + fragmenty configu).",
+        "options" => $opts
+    ];
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho($e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    $o = $a["opts"];
+    try {
+        $cfg = Pipeline.configFrom($a);
+        $from = $o["from"];
+        $until = $o["until"];
+        if (($o["only"] ?? null) !== null) { $from = $o["only"]; $until = $o["only"]; }
+        if ($o["rpm"] && $until === "package") { $until = "rpm"; }
+        $r = Pipeline.run($cfg, $from, $until, [
+            "install_deps" => $o["install-deps"], "no_fetch" => $o["no-fetch"], "fresh" => $o["fresh"], "menuconfig" => $o["menuconfig"]
+        ]);
+        if ($r["pack"] !== null && !Common.dry()) {
+            echo "";
+            Common.ok("jądro " . $r["pack"]["krel"] . " zbudowane");
+            echo "   archiwum : " . $r["pack"]["tarball"];
+            echo "   instalacja: zsi scripts/install.zsharp " . $r["pack"]["tarball"];
+        }
+        if ($r["rpm"] !== null && !Common.dry()) {
+            echo "   RPM       : " . $r["rpm"];
+            echo "   instalacja: sudo zypper --non-interactive install --allow-unsigned-rpm " . $r["rpm"];
+        }
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+    return 0;
+}
