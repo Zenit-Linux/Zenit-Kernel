@@ -1,1 +1,61 @@
+[source]
+# Źródła: repozytorium openSUSE/kernel-source (łatki SUSE nakładane na kernel.org).
+#   stable    — jądro Tumbleweed (zalecane; ma tarball na cdn.kernel.org)
+#   slowroll  — jądro Slowroll (wolniejsze wydania)
+#   master    — kolejne wydanie rc (BEZ gotowego tarballa — wymaga ręcznego dostarczenia, zob. README)
+#   SLE15-SP7 — jądro SLE 15 SP7 (starsza linia, konserwatywne)
+repo   = "https://github.com/openSUSE/kernel-source.git"
+branch = "stable"
+kernel_mirror = "https://cdn.kernel.org/pub/linux/kernel"
 
+[kernel]
+# Konfiguracja bazowa: config/<arch>/<flavor> z kernel-source. x86_64/default = pełny, ogólnodostępny config openSUSE
+# (praktycznie wszystkie sterowniki jako moduły, nic zawężonego do konkretnego CPU). Obsługiwane: x86_64, i386, arm64.
+arch   = "x86_64"
+flavor = "default"
+# Końcówka wersji jądra: uname -r => 7.3.7-zenit
+localversion = "-zenit"
+# Fragmenty nakładane na config SUSE, w kolejności (późniejsze nadpisują wcześniejsze):
+#   config/zenit.fragment    — ustawienia dla codziennego użytku (MGLRU, zswap+zstd, THP madvise, autogroup, kompresja zstd)
+#   config/norust.fragment   — wyłącza Rust w jądrze (nie wymaga rustc/bindgen; SUSE ma Rust domyślnie włączony)
+#   config/nodebug.fragment  — bez DWARF/BTF: ~2x mniejsza i szybsza budowa; KOSZT: znika BTF (bpftrace CO-RE) i sched_ext
+fragments = ["config/zenit.fragment", "config/norust.fragment"]
+
+[build]
+jobs = 0                       # 0 = liczba rdzeni, ograniczona przez wolny RAM (ram_per_job_mb na zadanie)
+ram_per_job_mb = 1536
+work_dir = "~/.cache/zenit-kernel"   # źródła i obiekty (kilkanaście GiB)
+out_dir  = "out"                     # gotowe archiwa (ścieżka względna = od katalogu repozytorium)
+min_free_gib = 10              # poniżej tyle wolnego miejsca w work_dir budowa się zatrzymuje
+nice = 10                      # priorytet kompilacji (0 = bez nice)
+ccache = true                  # użyj ccache, jeśli jest zainstalowany
+build_user = "zenit"
+build_host = "zenit"
+
+[patches]
+dir  = "patches"               # patches/series określa listę i kolejność
+fuzz = 0                       # dopuszczalny „fuzz” przy nakładaniu (0 = ściśle)
+
+[verify]
+# Gwarancja szerokiej zgodności sprzętowej: jeśli któraś z tych opcji nie jest y/m w końcowym configu, budowa się zatrzymuje.
+required = [
+  "MODULES", "BLK_DEV_INITRD", "DEVTMPFS", "EFI_STUB",
+  "SATA_AHCI", "ATA_PIIX", "ATA_GENERIC", "BLK_DEV_NVME",
+  "USB_STORAGE", "USB_XHCI_HCD", "USB_EHCI_HCD", "USB_OHCI_HCD", "USB_UHCI_HCD",
+  "EXT4_FS", "BTRFS_FS", "XFS_FS", "VFAT_FS",
+  "SCSI_SYM53C8XX_2", "E1000E", "R8169", "IWLWIFI", "SND_HDA_INTEL"
+]
+# Opcje, które nie mogą być włączone (zawężają jądro do konkretnego procesora => nie ruszy na starszym sprzęcie).
+forbidden = ["X86_NATIVE_CPU"]
+
+[install]
+bootloader = "grub2-mkconfig"  # grub2-mkconfig | update-bootloader | kernel-install | none
+initrd     = "generic"         # generic = dracut --no-hostonly (wstaje na dowolnym sprzęcie) | hostonly | none
+snapshot   = true              # migawka snapper przed instalacją (openSUSE z btrfs)
+tuning     = false             # zainstaluj tuning/ (sysctl + reguły udev I/O); można też: install.zsharp --tuning
+keep       = 3                 # ile jąder Zenit zostawia `update.zsharp --prune`
+
+[sign]
+# Secure Boot: klucz i certyfikat (PEM) zarejestrowane w MOK. Puste = jądro niepodpisane.
+key  = ""
+cert = ""
