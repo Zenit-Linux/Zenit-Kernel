@@ -1,0 +1,3 @@
+# Zenit-Kernel — bez Rusta w jądrze. Config openSUSE ma CONFIG_RUST=y, co wymaga pasujących wersji rustc/bindgen/rust-src
+# i potrafi zatrzymać budowę na innej dystrybucji. Rustowe sterowniki w 7.x są wciąż eksperymentalne.
+# CONFIG_RUST is not set
