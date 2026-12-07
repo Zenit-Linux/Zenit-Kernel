@@ -1,0 +1,94 @@
+namespace Pack;
+
+import Std.Os;
+import Std.Sh;
+import Std.Json;
+import Std.Time;
+import ./Common;
+
+##
+ * Zenit-Kernel — pakowanie zbudowanego jądra do jednego archiwum gotowego do instalacji:
+ *   boot/vmlinuz-KREL, boot/System.map-KREL, boot/config-KREL
+ *   usr/lib/modules/KREL/…            (moduły, depmod już wykonany; bez dowiązań build/source)
+ *   var/lib/zenit-kernel/KREL.json    (manifest: wersje, commit kernel-source, patche, skróty)
+ *   var/lib/zenit-kernel/KREL.files   (lista plików — do czystego usunięcia)
+ * Moduły trafiają do /usr/lib/modules (nie /lib), żeby tar nie podmienił dowiązania /lib na usrmerge.
+ * Pack nie zna kompilacji: Pipeline robi `modules_install` do work/stage/KREL i podaje $ctx.
+##
+
+func fileLines($stage) {
+    $r = Sh.run("find", [$stage, "-mindepth", "1", "-not", "-type", "d", "-printf", "%P\n"]);
+    if ($r["status"] !== 0) { throw new Exception("find nie powiodło się: " . $r["stderr"]); }
+    return sort(Sh.textLines($r["stdout"]));
+}
+
+func baseName($p) {
+    $parts = split($p, "/");
+    return $parts[count($parts) - 1];
+}
+
+##
+ * $ctx: ["krel","srcversion","branch","commit","fingerprint","patches" => [["file","sha256"],…],"image" => ścieżka obrazu].
+ * Zwraca ["krel","tarball","sha256","manifest"].
+##
+func make($cfg, $ctx) {
+    $tree = Common.treeDir($cfg);
+    $krel = $ctx["krel"];
+    $stage = Common.stageDir($cfg) . "/" . $krel;
+    if (Common.dry()) {
+        Common.info("(dry-run) kopiowanie obrazu, manifest, tar → " . Common.outDir($cfg));
+        return ["krel" => $krel, "tarball" => "(dry-run)", "sha256" => "", "manifest" => []];
+    }
+    $img = $ctx["image"];
+    if (!starts_with($img, "/")) { $img = $tree . "/" . $img; }
+    if (!Os.isFile($img)) { throw new Exception("brak obrazu jądra: " . $img); }
+    Common.mkdirs($stage . "/boot");
+    Common.mkdirs($stage . "/var/lib/zenit-kernel");
+    $vm = $stage . "/boot/vmlinuz-" . $krel;
+    Common.must("cp", ["-f", $img, $vm], ["quiet" => true]);
+    Common.must("cp", ["-f", $tree . "/System.map", $stage . "/boot/System.map-" . $krel], ["quiet" => true]);
+    Common.must("cp", ["-f", $tree . "/.config", $stage . "/boot/config-" . $krel], ["quiet" => true]);
+
+    $signed = false;
+    $key = Common.get($cfg, "sign.key", "");
+    $crt = Common.get($cfg, "sign.cert", "");
+    if ($key !== "" && $crt !== "") {
+        if (!Common.have("sbsign")) { throw new Exception("sign.key/sign.cert ustawione, ale brak sbsign (pakiet sbsigntools)"); }
+        Common.info("podpis Secure Boot (sbsign)");
+        Common.must("sbsign", ["--key", Common.path($cfg, $key), "--cert", Common.path($cfg, $crt), "--output", $vm . ".signed", $vm]);
+        Common.must("mv", ["-f", $vm . ".signed", $vm], ["quiet" => true]);
+        $signed = true;
+    }
+
+    $manifest = [
+        "name" => "zenit-kernel",
+        "krel" => $krel,
+        "srcversion" => $ctx["srcversion"],
+        "kernel_source" => ["repo" => Common.get($cfg, "source.repo"), "branch" => $ctx["branch"], "commit" => $ctx["commit"]],
+        "arch" => Common.get($cfg, "kernel.arch"),
+        "flavor" => Common.get($cfg, "kernel.flavor"),
+        "built" => Time.toIso(Time.fromUnix(Time.nowSeconds())),
+        "signed" => $signed,
+        "fingerprint" => $ctx["fingerprint"],
+        "patches" => $ctx["patches"],
+        "config_sha256" => Common.sha256File($tree . "/.config")
+    ];
+    Os.writeFile($stage . "/var/lib/zenit-kernel/" . $krel . ".json", Json.encodePretty($manifest) . "\n");
+    $fl = $stage . "/var/lib/zenit-kernel/" . $krel . ".files";
+    Os.writeFile($fl, "");
+    Os.writeFile($fl, join(fileLines($stage), "\n") . "\n");
+
+    $out = Common.outDir($cfg);
+    Common.mkdirs($out);
+    $zst = Common.have("zstd");
+    $tarball = $out . "/zenit-kernel-" . $krel . ($zst ? ".tar.zst" : ".tar.xz");
+    Common.info("archiwum " . $tarball);
+    Common.must("tar", [$zst ? "--zstd" : "-J", "-cpf", $tarball, "-C", $stage, "--owner=0", "--group=0", "--numeric-owner", "--sort=name", "."], ["quiet" => true]);
+    $sum = Common.sha256File($tarball);
+    Os.writeFile($tarball . ".sha256", $sum . "  " . baseName($tarball) . "\n");
+    Common.must("cp", ["-f", $tree . "/.config", $out . "/config-" . $krel], ["quiet" => true]);
+    $diff = Common.workDir($cfg) . "/config.diff";
+    if (Os.isFile($diff)) { Common.must("cp", ["-f", $diff, $out . "/config-" . $krel . ".diff"], ["quiet" => true]); }
+    Common.ok("gotowe: " . $tarball . " (" . Common.humanSize(Os.size($tarball)) . ")");
+    return ["krel" => $krel, "tarball" => $tarball, "sha256" => $sum, "manifest" => $manifest];
+}
