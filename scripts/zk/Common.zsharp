@@ -1,0 +1,357 @@
+namespace Common;
+
+import Std.Os;
+import Std.Path;
+import Std.Toml;
+import Std.Json;
+import Std.Sh;
+import Std.Hash;
+
+##
+ * Zenit-Kernel — wspólne funkcje skryptów: konfiguracja (config.toml + domyślne), ścieżki, uruchamianie poleceń
+ * (z trybem --dry-run i obsługą sudo), stan budowy, krótkie narzędzia.
+ *
+ * Konwencja: funkcje `cmd/cap/must` uruchamiają procesy. W trybie próbnym (ZK_DRY_RUN=1) `cmd` tylko drukuje polecenie.
+##
+
+# ───────────────────────── tryb próbny, komunikaty ─────────────────────────
+
+func dry() {
+    $v = System.env("ZK_DRY_RUN");
+    return $v !== null && $v !== "" && $v !== "0";
+}
+
+func setDry($on) {
+    if ($on) { System.setEnv("ZK_DRY_RUN", "1"); } else { System.unsetEnv("ZK_DRY_RUN"); }
+    return null;
+}
+
+func step($msg) { Sh.step($msg); return null; }
+func info($msg) { Sh.info($msg); return null; }
+func warn($msg) { Sh.warn($msg); return null; }
+func ok($msg) { Sh.success($msg); return null; }
+
+# ───────────────────────── konfiguracja ─────────────────────────
+
+func defaults() {
+    return [
+        "source" => [
+            "repo" => "https://github.com/openSUSE/kernel-source.git",
+            "branch" => "stable",
+            "kernel_mirror" => "https://cdn.kernel.org/pub/linux/kernel"
+        ],
+        "kernel" => [
+            "arch" => "x86_64",
+            "flavor" => "default",
+            "localversion" => "-zenit",
+            "fragments" => ["config/zenit.fragment", "config/norust.fragment"]
+        ],
+        "build" => [
+            "jobs" => 0,
+            "work_dir" => "~/.cache/zenit-kernel",
+            "out_dir" => "out",
+            "nice" => 10,
+            "ccache" => true,
+            "build_user" => "zenit",
+            "build_host" => "zenit",
+            "ram_per_job_mb" => 1536,
+            "min_free_gib" => 10
+        ],
+        "patches" => ["dir" => "patches", "fuzz" => 0],
+        "verify" => [
+            "required" => [
+                "MODULES", "BLK_DEV_INITRD", "DEVTMPFS", "EFI_STUB", "SATA_AHCI", "ATA_PIIX", "ATA_GENERIC",
+                "BLK_DEV_NVME", "USB_STORAGE", "USB_XHCI_HCD", "USB_EHCI_HCD", "USB_OHCI_HCD", "USB_UHCI_HCD",
+                "EXT4_FS", "BTRFS_FS", "XFS_FS", "VFAT_FS", "SCSI_SYM53C8XX_2", "E1000E", "R8169", "IWLWIFI", "SND_HDA_INTEL"
+            ],
+            "forbidden" => ["X86_NATIVE_CPU"]
+        ],
+        "install" => [
+            "bootloader" => "grub2-mkconfig",
+            "initrd" => "generic",
+            "snapshot" => true,
+            "tuning" => false,
+            "keep" => 3
+        ],
+        "sign" => ["key" => "", "cert" => ""]
+    ];
+}
+
+func isList($a) {
+    if (!is_array($a)) { return false; }
+    $i = 0;
+    foreach ($a as $k => $v) {
+        if ($k !== $i) { return false; }
+        $i++;
+    }
+    return true;
+}
+
+##
+ * Głębokie scalenie tablic asocjacyjnych: tabele się scalają, listy i wartości proste są zastępowane.
+##
+func deepMerge($base, $over) {
+    foreach ($over as $k => $v) {
+        if (has_key($base, $k) && is_array($v) && is_array($base[$k]) && !isList($v) && !isList($base[$k]) && count($base[$k]) > 0) {
+            $base[$k] = deepMerge($base[$k], $v);
+        } else {
+            $base[$k] = $v;
+        }
+    }
+    return $base;
+}
+
+func get($cfg, $path, $default = null) {
+    $cur = $cfg;
+    foreach (split($path, ".") as $p) {
+        if (!is_array($cur) || !has_key($cur, $p)) { return $default; }
+        $cur = $cur[$p];
+    }
+    return $cur;
+}
+
+func setPath($cfg, $path, $value) {
+    $parts = split($path, ".");
+    if (count($parts) === 1) { $cfg[$parts[0]] = $value; return $cfg; }
+    $head = $parts[0];
+    $rest = join(array_slice($parts, 1), ".");
+    $sub = (has_key($cfg, $head) && is_array($cfg[$head])) ? $cfg[$head] : [];
+    $cfg[$head] = setPath($sub, $rest, $value);
+    return $cfg;
+}
+
+##
+ * Wartość z linii poleceń (--set klucz=wartość): true/false, liczba całkowita albo tekst; „a,b” zostaje tekstem.
+##
+func parseScalar($s) {  # listy podawaj po przecinku: -s verify.required=A,B (Common.load zamieni je na tablice)
+    if ($s === "true") { return true; }
+    if ($s === "false") { return false; }
+    $n = strlen($s);
+    if ($n > 0) {
+        $digits = true;
+        for ($i = 0; $i < $n; $i++) { if (!is_digit(substr($s, $i, 1))) { $digits = false; break; } }
+        if ($digits) { return intval($s); }
+    }
+    return $s;
+}
+
+func root() {
+    $d = Path.dirname(Path.absolute(System.args()[0]));
+    while ($d !== "/" && !Os.isFile($d . "/config.toml")) { $d = Path.dirname($d); }
+    if (!Os.isFile($d . "/config.toml")) { throw new Exception("nie znaleziono korzenia repozytorium (brak config.toml)"); }
+    return $d;
+}
+
+##
+ * Wczytuje config.toml (albo $file), scala z domyślnymi i stosuje nadpisania $sets = ["klucz=wartość", ...].
+##
+func load($file = null, $sets = []) {
+    $r = root();
+    $path = $file === null ? $r . "/config.toml" : $file;
+    if (!Os.isFile($path)) { throw new Exception("brak pliku konfiguracji: " . $path); }
+    $cfg = deepMerge(defaults(), Toml.decode(Os.readFile($path)));
+    foreach ($sets as $s) {
+        $i = index_of($s, "=");
+        if ($i <= 0) { throw new Exception("zły format --set (oczekiwano klucz=wartość): " . $s); }
+        $cfg = setPath($cfg, substr($s, 0, $i), parseScalar(substr($s, $i + 1)));
+    }
+    foreach (["kernel.fragments", "verify.required", "verify.forbidden"] as $lp) {
+        $v = get($cfg, $lp);
+        if (is_string($v)) {
+            $items = [];
+            foreach (split($v, ",") as $x) { if (trim($x) !== "") { $items[] = trim($x); } }
+            $cfg = setPath($cfg, $lp, $items);
+        }
+    }
+    $cfg["_root"] = $r;
+    validate($cfg);
+    return $cfg;
+}
+
+func supportedArch($arch) {
+    if ($arch === "x86_64" || $arch === "i386") { return "x86"; }
+    if ($arch === "arm64") { return "arm64"; }
+    return null;
+}
+
+func validate($cfg) {
+    $arch = get($cfg, "kernel.arch");
+    if (supportedArch($arch) === null) { throw new Exception("nieobsługiwana architektura: " . $arch . " (x86_64, i386, arm64)"); }
+    $lv = get($cfg, "kernel.localversion");
+    if (!is_string($lv) || $lv === "" || !starts_with($lv, "-")) { throw new Exception("kernel.localversion musi zaczynać się od „-” (np. -zenit)"); }
+    foreach (["bootloader" => ["grub2-mkconfig", "update-bootloader", "kernel-install", "none"], "initrd" => ["generic", "hostonly", "none"]] as $k => $allowed) {
+        if (!in_array(get($cfg, "install." . $k), $allowed)) { throw new Exception("install." . $k . " musi być jednym z: " . join($allowed, ", ")); }
+    }
+    if (!is_array(get($cfg, "kernel.fragments"))) { throw new Exception("kernel.fragments musi być listą ścieżek"); }
+    return true;
+}
+
+# ───────────────────────── ścieżki ─────────────────────────
+
+##
+ * Rozwija ~ i $ZMIENNE; ścieżka względna liczy się od katalogu repozytorium.
+##
+func path($cfg, $p) {
+    $p = Sh.expand($p);
+    if (!starts_with($p, "/")) { $p = $cfg["_root"] . "/" . $p; }
+    return Path.normalize($p);
+}
+
+func workDir($cfg) { return path($cfg, get($cfg, "build.work_dir")); }
+func outDir($cfg) { return path($cfg, get($cfg, "build.out_dir")); }
+func treeDir($cfg) { return workDir($cfg) . "/tree"; }
+func ksDir($cfg) { return workDir($cfg) . "/kernel-source"; }
+func tarDir($cfg) { return workDir($cfg) . "/tarballs"; }
+func stageDir($cfg) { return workDir($cfg) . "/stage"; }
+func statePath($cfg) { return workDir($cfg) . "/state.json"; }
+
+func mkdirs($p) {
+    if (Os.isDir($p)) { return null; }
+    if (dry()) { return null; }
+    $cur = starts_with($p, "/") ? "" : ".";
+    foreach (split($p, "/") as $seg) {
+        if ($seg === "") { continue; }
+        $cur = $cur . "/" . $seg;
+        if (!Os.isDir($cur)) { Os.mkdir($cur); }
+    }
+    return null;
+}
+
+# ───────────────────────── uruchamianie poleceń ─────────────────────────
+
+##
+ * Uruchamia program z odziedziczonym terminalem i zwraca kod wyjścia.
+ * $opts: "cwd" => katalog, "env" => [NAZWA => wartość], "root" => true (sudo, gdy nie root), "quiet" => true (bez echa polecenia),
+ *        "mutating" => false (uruchom nawet w trybie próbnym — tylko dla poleceń bez skutków ubocznych).
+##
+func cmd($prog, $args = [], $opts = []) {
+    if (($opts["root"] ?? false) === true) {
+        $e = Sh.elevate($prog, $args);
+        $prog = $e[0];
+        $args = $e[1];
+    }
+    $quiet = ($opts["quiet"] ?? false) === true;
+    if (!$quiet) { echo Sh.color("dim", "$ " . Sh.cmdline($prog, $args)); }
+    if (dry() && ($opts["mutating"] ?? true) === true) { return 0; }
+    $saved = [];
+    if (has_key($opts, "env")) {
+        foreach ($opts["env"] as $k => $v) {
+            $saved[$k] = System.env($k);
+            System.setEnv($k, strval($v));
+        }
+    }
+    $old = null;
+    $code = 1;
+    try {
+        if (($opts["cwd"] ?? null) !== null) { $old = System.cwd(); System.chdir($opts["cwd"]); }
+        $code = Process.exec($prog, $args);
+    } catch (Exception $e) {
+        eecho("nie można uruchomić " . $prog . ": " . $e->getMessage());
+        $code = 127;
+    } finally {
+        if ($old !== null) { System.chdir($old); }
+        foreach ($saved as $k => $v) {
+            if ($v === null) { System.unsetEnv($k); } else { System.setEnv($k, $v); }
+        }
+    }
+    return $code;
+}
+
+func must($prog, $args = [], $opts = []) {
+    $code = cmd($prog, $args, $opts);
+    if ($code !== 0) { throw new Exception($prog . " zakończyło się kodem " . $code); }
+    return null;
+}
+
+##
+ * Uruchamia program i zbiera wyjście: ["status","stdout","stderr","ok"]. Nie rzuca wyjątków; bez echa.
+ * Polecenia tylko do odczytu wykonują się także w trybie próbnym.
+##
+func cap($prog, $args = [], $cwd = null) {
+    if ($cwd === null) { return Sh.run($prog, $args); }
+    $old = System.cwd();
+    System.chdir($cwd);
+    try { $r = Sh.run($prog, $args); }
+    finally { System.chdir($old); }
+    return $r;
+}
+
+func have($prog) { return Os.which($prog) !== null; }
+
+func running() { return Sh.out("uname", ["-r"]); }
+
+# ───────────────────────── zasoby ─────────────────────────
+
+func memAvailableKb() {
+    if (!Os.isFile("/proc/meminfo")) { return 0; }
+    foreach (Sh.textLines(Os.readFile("/proc/meminfo")) as $l) {
+        if (starts_with($l, "MemAvailable:")) {
+            $f = Sh.fields($l);
+            return intval($f[1]);
+        }
+    }
+    return 0;
+}
+
+##
+ * Liczba zadań make: z configu (build.jobs > 0) albo liczba rdzeni, ale nie więcej niż pozwala wolna pamięć
+ * (build.ram_per_job_mb na zadanie) — na starych komputerach z małym RAM-em unika to zabicia kompilacji przez OOM.
+##
+func jobs($cfg) {
+    $want = get($cfg, "build.jobs", 0);
+    if ($want > 0) { return $want; }
+    $n = Os.cpus();
+    $mem = memAvailableKb();
+    if ($mem > 0) {
+        $cap = intval($mem / 1024 / get($cfg, "build.ram_per_job_mb", 1536));
+        if ($cap < 1) { $cap = 1; }
+        if ($cap < $n) { $n = $cap; }
+    }
+    return $n < 1 ? 1 : $n;
+}
+
+func freeKb($path) {
+    $r = Sh.run("df", ["-Pk", $path]);
+    if ($r["status"] !== 0) { return -1; }
+    $lines = Sh.textLines($r["stdout"]);
+    if (count($lines) < 2) { return -1; }
+    $f = Sh.fields($lines[1]);
+    return count($f) >= 4 ? intval($f[3]) : -1;
+}
+
+# ───────────────────────── skróty, stan ─────────────────────────
+
+func sha256File($p) {
+    if (have("sha256sum")) {
+        $r = Sh.run("sha256sum", [$p]);
+        if ($r["status"] === 0) { return Sh.fields($r["stdout"])[0]; }
+    }
+    return Hash.sha256(Os.readFile($p));
+}
+
+func loadState($cfg) {
+    $p = statePath($cfg);
+    if (!Os.isFile($p)) { return []; }
+    try { $s = Json.decode(Os.readFile($p)); }
+    catch (Exception $e) { return []; }
+    return is_array($s) ? $s : [];
+}
+
+func saveState($cfg, $state) {
+    if (dry()) { return null; }
+    mkdirs(workDir($cfg));
+    $tmp = statePath($cfg) . ".tmp";
+    Os.writeFile($tmp, Json.encodePretty($state) . "\n");
+    Os.rename($tmp, statePath($cfg));
+    return null;
+}
+
+func humanSize($bytes) {
+    $units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    $v = $bytes;
+    $i = 0;
+    while ($v >= 1024 && $i < 4) { $v = $v / 1024; $i++; }
+    return strval(intval($v * 10 + 0.5) / 10) . " " . $units[$i];
+}
+
+func fail($msg) { throw new Exception($msg); }
