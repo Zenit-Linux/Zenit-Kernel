@@ -1,0 +1,169 @@
+namespace Kbuild;
+
+import Std.Os;
+import Std.Sh;
+import ./Common;
+import ./Kconf;
+
+##
+ * Zenit-Kernel — konfiguracja i kompilacja jądra w drzewie work/tree.
+ *   configure : .config SUSE + wygenerowany wpis LOCALVERSION + fragmenty z configu => `make olddefconfig` => weryfikacja
+ *   compile   : `make` (domyślny cel „all”: obraz + moduły) z nice, ccache i liczbą zadań dopasowaną do RAM-u
+##
+
+func srcArch($cfg) { return Common.supportedArch(Common.get($cfg, "kernel.arch")); }
+
+func mkArgs($cfg, $targets, $withJobs, $silent) {
+    $a = [];
+    if ($silent) { $a[] = "-s"; }
+    if ($withJobs) { $a[] = "-j" . Common.jobs($cfg); }
+    $a[] = "ARCH=" . srcArch($cfg);
+    $a[] = "KBUILD_BUILD_USER=" . Common.get($cfg, "build.build_user");
+    $a[] = "KBUILD_BUILD_HOST=" . Common.get($cfg, "build.build_host");
+    if (Common.get($cfg, "build.ccache") === true && Common.have("ccache")) { $a[] = "CC=ccache gcc"; }
+    foreach ($targets as $t) { $a[] = $t; }
+    return $a;
+}
+
+##
+ * make w drzewie jądra (z odziedziczonym terminalem). Zwraca kod wyjścia.
+##
+func mk($cfg, $targets, $withJobs = true, $silent = false) {
+    $args = mkArgs($cfg, $targets, $withJobs, $silent);
+    $opts = ["cwd" => Common.treeDir($cfg)];
+    $nice = Common.get($cfg, "build.nice", 0);
+    if ($nice > 0 && Common.have("nice")) {
+        $full = ["-n", strval($nice), "make"];
+        foreach ($args as $a) { $full[] = $a; }
+        return Common.cmd("nice", $full, $opts);
+    }
+    return Common.cmd("make", $args, $opts);
+}
+
+func mkMust($cfg, $targets, $withJobs = true, $silent = false) {
+    $code = mk($cfg, $targets, $withJobs, $silent);
+    if ($code !== 0) { throw new Exception("make " . join($targets, " ") . " zakończyło się kodem " . $code); }
+    return null;
+}
+
+##
+ * make -s <cel> z przechwyceniem wyjścia (np. kernelrelease, image_name).
+##
+func mkOut($cfg, $target) {
+    $r = Common.cap("make", ["-s", "ARCH=" . srcArch($cfg), $target], Common.treeDir($cfg));
+    if ($r["status"] !== 0) { throw new Exception("make " . $target . " nie powiodło się: " . trim($r["stderr"])); }
+    return trim($r["stdout"]);
+}
+
+func kernelRelease($cfg) { return mkOut($cfg, "kernelrelease"); }
+
+##
+ * Wpisy wynikające z config.toml (nie ze statycznych fragmentów).
+##
+func generatedEntries($cfg) {
+    return [
+        ["sym" => "LOCALVERSION", "value" => "\"" . Common.get($cfg, "kernel.localversion") . "\""],
+        ["sym" => "LOCALVERSION_AUTO", "value" => "n"]
+    ];
+}
+
+func fragmentPaths($cfg) {
+    $res = [];
+    foreach (Common.get($cfg, "kernel.fragments") as $p) { $res[] = Common.path($cfg, $p); }
+    return $res;
+}
+
+func shortList($items, $max = 15) {
+    $c = count($items);
+    if ($c <= $max) { return join($items, ", "); }
+    return join(array_slice($items, 0, $max), ", ") . " … (+" . ($c - $max) . ")";
+}
+
+##
+ * Buduje końcowy .config. $opts: "menuconfig" => true (interaktywnie po scaleniu fragmentów).
+ * Zwraca ["changes" => liczba różnic względem configu SUSE, "problems" => wynik Kconf.verify].
+##
+func configure($cfg, $opts = []) {
+    $tree = Common.treeDir($cfg);
+    $dot = $tree . "/.config";
+    $base = $tree . "/.config.suse";
+    if (Common.dry()) {
+        Common.info("(dry-run) scalenie fragmentów: " . join(fragmentPaths($cfg), " "));
+        mkMust($cfg, ["olddefconfig"], false, true);
+        return ["changes" => 0, "problems" => []];
+    }
+    if (!Os.isFile($tree . "/Makefile")) { throw new Exception("brak drzewa źródeł w " . $tree . " — uruchom najpierw etap „tree”"); }
+    if (!Os.isFile($base)) {
+        if (!Os.isFile($dot)) {
+            $src = Common.ksDir($cfg) . "/config/" . Common.get($cfg, "kernel.arch") . "/" . Common.get($cfg, "kernel.flavor");
+            if (!Os.isFile($src)) { throw new Exception("brak bazowego .config (" . $src . ")"); }
+            Common.must("cp", ["-f", $src, $dot], ["quiet" => true]);
+        }
+        Common.must("cp", ["-f", $dot, $base], ["quiet" => true]);
+    }
+    $entries = generatedEntries($cfg);
+    foreach (Kconf.loadFragments(fragmentPaths($cfg)) as $e) { $entries[] = $e; }
+    $m = Kconf.merge(Os.readFile($base), $entries);
+    Os.writeFile($dot, $m["text"]);
+    Common.info("fragmenty: zmieniono " . $m["replaced"] . ", dopisano " . count($m["appended"]) . " opcji");
+    mkMust($cfg, ["olddefconfig"], false, true);
+    if (($opts["menuconfig"] ?? false) === true) {
+        Common.info("menuconfig — zapisz zmiany i wyjdź");
+        mkMust($cfg, ["menuconfig"], false, false);
+    }
+    $final = Os.readFile($dot);
+
+    $problems = Kconf.verify($entries, $final);
+    $absent = [];
+    $differs = [];
+    foreach ($problems as $p) {
+        if ($p["kind"] === "absent") { $absent[] = $p["sym"]; }
+        else if ($p["kind"] === "differs") { $differs[] = $p["sym"] . " (chciano " . $p["want"] . ", jest " . $p["got"] . ")"; }
+    }
+    if (count($absent) > 0) { Common.warn("opcje z fragmentów nieobecne w tym drzewie/zależności niespełnione: " . shortList($absent)); }
+    if (count($differs) > 0) { Common.warn("Kconfig zmienił wartość opcji: " . shortList($differs)); }
+
+    $forb = Kconf.presentForbidden(Common.get($cfg, "verify.forbidden"), $final);
+    if (count($forb) > 0) { throw new Exception("w configu są opcje zabronione (zawężają jądro do konkretnego CPU): " . join($forb, ", ")); }
+    $req = Kconf.missingRequired(Common.get($cfg, "verify.required"), $final);
+    if (count($req) > 0) {
+        throw new Exception("w configu brakuje opcji wymaganych dla szerokiej zgodności sprzętowej: " . join($req, ", ") .
+            "\nSprawdź fragmenty w kernel.fragments albo zmień listę verify.required w config.toml.");
+    }
+    $conf = Kconf.parseConfig($final);
+    if (($conf["DEBUG_INFO_BTF"] ?? "n") === "y" && !Common.have("pahole")) {
+        throw new Exception("config ma DEBUG_INFO_BTF=y, a brak programu pahole (pakiet dwarves). Zainstaluj go albo dodaj config/nodebug.fragment do kernel.fragments.");
+    }
+    $changes = Kconf.diff(Os.readFile($base), $final);
+    Os.writeFile(Common.workDir($cfg) . "/config.diff", Kconf.diffText($changes));
+    Common.ok("config gotowy: " . count($changes) . " opcji różni się od configu openSUSE (lista: " . Common.workDir($cfg) . "/config.diff)");
+    return ["changes" => count($changes), "problems" => $problems];
+}
+
+##
+ * Ścieżka obrazu jądra względem drzewa (make image_name: arch/x86/boot/bzImage, arch/arm64/boot/Image …).
+##
+func imageRel($cfg) {
+    $r = Common.cap("make", ["-s", "ARCH=" . srcArch($cfg), "image_name"], Common.treeDir($cfg));
+    $p = trim($r["stdout"]);
+    if ($r["status"] === 0 && $p !== "") { return $p; }
+    return srcArch($cfg) === "arm64" ? "arch/arm64/boot/Image" : "arch/x86/boot/bzImage";
+}
+
+##
+ * make modules_install do <stage>/usr (moduły lądują w usr/lib/modules/KREL; depmod wykonany; bez dowiązań build/source).
+##
+func modulesInstall($cfg, $stage, $krel) {
+    mkMust($cfg, ["INSTALL_MOD_PATH=" . $stage . "/usr", "INSTALL_MOD_STRIP=1", "modules_install"]);
+    foreach (["build", "source"] as $l) {
+        Common.must("rm", ["-f", $stage . "/usr/lib/modules/" . $krel . "/" . $l], ["quiet" => true]);
+    }
+    return null;
+}
+
+func compile($cfg) {
+    if (!Common.dry() && !Os.isFile(Common.treeDir($cfg) . "/.config")) { throw new Exception("brak .config — uruchom etap „config”"); }
+    Common.info("kompilacja: -j" . Common.jobs($cfg) . " (RAM wolny: " . intval(Common.memAvailableKb() / 1024) . " MiB)");
+    mkMust($cfg, []);
+    return null;
+}
