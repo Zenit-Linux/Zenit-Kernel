@@ -1,1 +1,53 @@
+#!/usr/bin/env zsi
+##
+ * Zenit-Kernel — aktualizacja: sprawdza, czy openSUSE wydało nowe jądro (commit w kernel-source) albo zmieniły się
+ * lokalne wejścia (config.toml, fragmenty, patche); jeśli tak — buduje, opcjonalnie instaluje i czyści stare jądra.
+ *
+ *   zsi scripts/update.zsharp --check             tylko sprawdź: kod 0 = aktualne, 10 = jest aktualizacja
+ *   zsi scripts/update.zsharp                     zbuduj, gdy jest co
+ *   zsi scripts/update.zsharp --install --prune   zbuduj, zainstaluj i zostaw install.keep najnowszych jąder
+ * Nadaje się do uruchamiania z timera systemd (--check) i ręcznie.
+##
+import Std.Args;
+import Std.Sh;
+import ./zk/Common;
+import ./zk/Pipeline;
+import ./zk/Inst;
 
+func spec() {
+    $opts = Pipeline.commonOptions();
+    foreach ([
+        ["long" => "check", "flag" => true, "help" => "tylko sprawdź (kod 10 = dostępna aktualizacja)"],
+        ["long" => "install", "short" => "i", "flag" => true, "help" => "po zbudowaniu zainstaluj"],
+        ["long" => "prune", "flag" => true, "help" => "po instalacji usuń stare jądra (zostaje install.keep)"],
+        ["long" => "force", "short" => "f", "flag" => true, "help" => "buduj nawet, gdy nic się nie zmieniło"],
+        ["long" => "jobs", "short" => "j", "value" => "N", "type" => "int", "help" => "liczba zadań make"],
+        ["long" => "install-deps", "flag" => true, "help" => "doinstaluj brakujące pakiety (zypper)"],
+        ["long" => "rpm", "flag" => true, "help" => "zbuduj też pakiet RPM"]
+    ] as $o) { $opts[] = $o; }
+    return ["name" => "update.zsharp", "version" => "0.1.0", "summary" => "Sprawdza i buduje nowe jądro Zenit.", "options" => $opts];
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho($e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    $o = $a["opts"];
+    try {
+        $cfg = Pipeline.configFrom($a);
+        Common.step("sprawdzanie aktualizacji");
+        $s = Pipeline.status($cfg, true);
+        Common.info($s["reason"]);
+        if (!$s["needs_build"] && !$o["force"]) { return 0; }
+        if ($o["check"]) { return 10; }
+        $r = Pipeline.run($cfg, "deps", $o["rpm"] ? "rpm" : "package", ["install_deps" => $o["install-deps"], "no_fetch" => true]);
+        if ($o["install"] && $r["pack"] !== null && !Common.dry()) {
+            Inst.install($cfg, $r["pack"]["tarball"], ["force" => false]);
+            if ($o["prune"]) { Inst.prune($cfg, Common.get($cfg, "install.keep")); }
+        }
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+    return 0;
+}
