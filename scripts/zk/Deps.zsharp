@@ -1,0 +1,130 @@
+namespace Deps;
+
+import Std.Os;
+import Std.Sh;
+import Std.Suse;
+import Std.Path;
+import ./Common;
+
+##
+ * Zenit-Kernel — zależności budowy: narzędzia, nagłówki i zasoby (dysk). Na openSUSE brakujące pakiety można doinstalować
+ * przez zypper (--install-deps). Nazwy pakietów są dla openSUSE (Tumbleweed/Leap/Slowroll).
+##
+
+func buildTools() {
+    return [
+        ["cmds" => ["gcc"], "pkg" => "gcc"],
+        ["cmds" => ["make"], "pkg" => "make"],
+        ["cmds" => ["ld"], "pkg" => "binutils"],
+        ["cmds" => ["bc"], "pkg" => "bc"],
+        ["cmds" => ["flex"], "pkg" => "flex"],
+        ["cmds" => ["bison"], "pkg" => "bison"],
+        ["cmds" => ["perl"], "pkg" => "perl"],
+        ["cmds" => ["python3"], "pkg" => "python3"],
+        ["cmds" => ["git"], "pkg" => "git-core"],
+        ["cmds" => ["patch"], "pkg" => "patch"],
+        ["cmds" => ["xz"], "pkg" => "xz"],
+        ["cmds" => ["zstd"], "pkg" => "zstd"],
+        ["cmds" => ["curl"], "pkg" => "curl"],
+        ["cmds" => ["tar"], "pkg" => "tar"],
+        ["cmds" => ["cpio"], "pkg" => "cpio"],
+        ["cmds" => ["openssl"], "pkg" => "openssl"],
+        ["cmds" => ["find"], "pkg" => "findutils"],
+        ["cmds" => ["depmod"], "pkg" => "kmod"],
+        ["cmds" => ["pahole"], "pkg" => "dwarves"],
+        ["cmds" => ["gpgv", "gpgv2"], "pkg" => "gpg2"],
+        ["files" => ["/usr/include/openssl/opensslv.h"], "pkg" => "libopenssl-devel"],
+        ["files" => ["/usr/include/libelf.h"], "pkg" => "libelf-devel"],
+        ["files" => ["/usr/include/ncurses.h", "/usr/include/ncurses/ncurses.h"], "pkg" => "ncurses-devel", "optional" => true]
+    ];
+}
+
+func installTools() {
+    return [
+        ["cmds" => ["dracut"], "pkg" => "dracut"],
+        ["cmds" => ["depmod"], "pkg" => "kmod"],
+        ["cmds" => ["tar"], "pkg" => "tar"]
+    ];
+}
+
+func satisfied($t) {
+    if (has_key($t, "cmds")) {
+        foreach ($t["cmds"] as $c) { if (Os.which($c) !== null) { return true; } }
+        return false;
+    }
+    foreach ($t["files"] as $f) { if (Os.exists($f)) { return true; } }
+    return false;
+}
+
+func label($t) {
+    return has_key($t, "cmds") ? join($t["cmds"], " | ") : join($t["files"], " | ");
+}
+
+##
+ * Lista brakujących pozycji [["what" => "gcc", "pkg" => "gcc", "optional" => bool]].
+##
+func missing($tools) {
+    $res = [];
+    foreach ($tools as $t) {
+        if (!satisfied($t)) { $res[] = ["what" => label($t), "pkg" => $t["pkg"], "optional" => ($t["optional"] ?? false)]; }
+    }
+    return $res;
+}
+
+func pkgList($miss) {
+    $pk = [];
+    $seen = [];
+    foreach ($miss as $m) {
+        if (!has_key($seen, $m["pkg"])) { $pk[] = $m["pkg"]; $seen[$m["pkg"]] = true; }
+    }
+    return $pk;
+}
+
+##
+ * Sprawdza narzędzia. $autoInstall = true => na openSUSE doinstaluje brakujące pakiety zypperem.
+ * W trybie próbnym tylko ostrzega.
+##
+func ensure($cfg, $autoInstall = false, $forInstall = false, $rpm = false) {
+    $tools = $forInstall ? installTools() : buildTools();
+    if ($rpm) { $tools[] = ["cmds" => ["rpmbuild"], "pkg" => "rpm-build"]; }
+    $miss = missing($tools);
+    $hard = [];
+    foreach ($miss as $m) { if (!$m["optional"]) { $hard[] = $m; } else { Common.warn("brak opcjonalnego: " . $m["what"] . " (pakiet " . $m["pkg"] . ")"); } }
+    if (count($hard) === 0) { Common.ok("narzędzia budowy: komplet"); return true; }
+    $pk = pkgList($hard);
+    Common.warn("brakuje: " . join(map($hard, fn($m) => $m["what"]), ", "));
+    if ($autoInstall && Suse.isSuse()) {
+        if (Common.dry()) { System.setEnv("ZS_SUSE_DRY_RUN", "1"); }
+        Common.info("zypper install " . join($pk, " "));
+        Suse.install($pk, ["noRecommends" => true]);
+        if (Common.dry()) { return true; }
+        $again = missing($tools);
+        $still = [];
+        foreach ($again as $m) { if (!$m["optional"]) { $still[] = $m["what"]; } }
+        if (count($still) > 0) { throw new Exception("po instalacji nadal brakuje: " . join($still, ", ")); }
+        return true;
+    }
+    if (Common.dry()) { return true; }
+    $hint = Suse.isSuse() ? "Doinstaluj: sudo zypper install " . join($pk, " ") . "  (albo uruchom z --install-deps)" : "Zainstaluj odpowiedniki pakietów: " . join($pk, ", ");
+    throw new Exception("brak wymaganych narzędzi.\n" . $hint);
+}
+
+func nearestExisting($p) {
+    while ($p !== "/" && !Os.exists($p)) { $p = Path.dirname($p); }
+    return $p;
+}
+
+##
+ * Miejsce na dysku w katalogu roboczym: poniżej min_gib przerywa, poniżej comfy_gib ostrzega.
+ * Pełny config openSUSE z DWARF+BTF zajmuje ok. 25 GiB, z config/nodebug.fragment ok. 10 GiB.
+##
+func disk($cfg, $minGib = null, $comfyGib = 25) {
+    if ($minGib === null) { $minGib = Common.get($cfg, "build.min_free_gib", 10); }
+    $dir = Common.workDir($cfg);
+    $kb = Common.freeKb(nearestExisting($dir));
+    if ($kb < 0) { Common.warn("nie udało się sprawdzić wolnego miejsca w " . $dir); return null; }
+    $gib = intval($kb / 1024 / 1024);
+    if ($gib < $minGib) { throw new Exception("za mało miejsca w " . $dir . ": " . $gib . " GiB (potrzeba co najmniej " . $minGib . " GiB; zmień build.work_dir)"); }
+    if ($gib < $comfyGib) { Common.warn("wolne miejsce w " . $dir . ": " . $gib . " GiB — przy pełnych symbolach debug (DWARF+BTF) może zabraknąć (komfortowo: " . $comfyGib . " GiB)"); }
+    return $gib;
+}
