@@ -1,0 +1,204 @@
+namespace Pipeline;
+
+import Std.Os;
+import Std.Sh;
+import Std.Json;
+import Std.Hash;
+import Std.Time;
+# UWAGA (zsi 0.3): ten sam plik importowany tym samym napisem przez moduł i przez moduł, który on importuje, jest
+# ładowany dwa razy („funkcja … zdefiniowana wielokrotnie”). Dlatego Common jest tu importowany inną ścieżką
+# (../zk/Common) niż w modułach-liściach (./Common), a skrypty w scripts/ używają jeszcze innej (./zk/Common).
+import ../zk/Common;
+import ./Deps;
+import ./Ksrc;
+import ./Series;
+import ./Kbuild;
+import ./Pack;
+import ./Rpm;
+
+##
+ * Zenit-Kernel — potok budowy. Etapy (w tej kolejności):
+ *   deps     narzędzia i miejsce na dysku
+ *   fetch    kernel-source (git) + tarball kernel.org
+ *   tree     sequence-patch (łatki SUSE) + nasze patche z patches/series
+ *   config   .config SUSE + fragmenty => olddefconfig => weryfikacja (zgodność sprzętowa, brak -march=native)
+ *   compile  make
+ *   package  modules_install + archiwum z manifestem i sumą SHA-256
+ *   rpm      pakiet RPM dla openSUSE z work/stage (opcjonalny: --rpm / --until rpm)
+ * Można uruchomić dowolny przedział (--from/--until/--only); stan między etapami trzyma work/state.json.
+##
+
+func stages() { return ["deps", "fetch", "tree", "config", "compile", "package", "rpm"]; }
+
+func stageIndex($name) {
+    $i = 0;
+    foreach (stages() as $s) {
+        if ($s === $name) { return $i; }
+        $i++;
+    }
+    throw new Exception("nieznany etap: " . $name . " (dostępne: " . join(stages(), ", ") . ")");
+}
+
+# ───────────────────────── wspólne opcje CLI ─────────────────────────
+
+func commonOptions() {
+    return [
+        ["long" => "config", "short" => "c", "value" => "PLIK", "help" => "plik konfiguracji (domyślnie config.toml w repozytorium)"],
+        ["long" => "set", "short" => "s", "value" => "KLUCZ=WARTOŚĆ", "multiple" => true, "help" => "nadpisz opcję z config.toml, np. -s source.branch=slowroll"],
+        ["long" => "dry-run", "flag" => true, "help" => "tylko pokaż polecenia, nic nie zmieniaj"]
+    ];
+}
+
+##
+ * Wczytuje konfigurację z wyniku Args.parse i włącza tryb próbny.
+##
+func configFrom($parsed) {
+    $o = $parsed["opts"];
+    Common.setDry(($o["dry-run"] ?? false) === true);
+    $sets = ($o["set"] ?? []);
+    if (!is_array($sets)) { $sets = [$sets]; }
+    if (($o["jobs"] ?? null) !== null) { $sets[] = "build.jobs=" . $o["jobs"]; }
+    return Common.load(($o["config"] ?? null), $sets);
+}
+
+# ───────────────────────── odcisk wejść ─────────────────────────
+
+##
+ * Skrót wszystkiego, co wpływa na wynik oprócz źródeł SUSE: ustawienia jądra, fragmenty configu, serię patchy.
+##
+func inputsHash($cfg) {
+    $parts = [];
+    $core = [
+        "source" => $cfg["source"], "kernel" => $cfg["kernel"], "patches" => $cfg["patches"],
+        "verify" => $cfg["verify"], "sign" => $cfg["sign"]
+    ];
+    $parts[] = "cfg:" . Hash.sha256(Json.encode($core));
+    foreach ($cfg["kernel"]["fragments"] as $p) {
+        $f = Common.path($cfg, $p);
+        $parts[] = "frag:" . $p . ":" . (Os.isFile($f) ? Common.sha256File($f) : "-");
+    }
+    foreach (Series.hashes($cfg) as $h) { $parts[] = "patch:" . $h["file"] . ":" . $h["sha256"]; }
+    return Hash.sha256(join($parts, "\n"));
+}
+
+func fingerprint($cfg, $ctx) {
+    return Hash.sha256($ctx["commit"] . "|" . $ctx["srcversion"] . "|" . inputsHash($cfg));
+}
+
+##
+ * Czy jest co budować: porównuje commit kernel-source i wejścia lokalne z ostatnią udaną budową.
+ * $fetch = true => najpierw aktualizuje kernel-source (sieć).
+##
+func status($cfg, $fetch = true) {
+    $ctx = Ksrc.sync($cfg, $fetch);
+    $fp = fingerprint($cfg, $ctx);
+    $st = Common.loadState($cfg);
+    $built = ($st["built"] ?? null);
+    $res = ["ctx" => $ctx, "fingerprint" => $fp, "built" => $built, "needs_build" => true, "reason" => "jeszcze nie budowano"];
+    if ($built !== null) {
+        if (($built["fingerprint"] ?? "") === $fp) {
+            $res["needs_build"] = false;
+            $res["reason"] = "aktualne (" . $built["krel"] . ")";
+        } else if (($built["commit"] ?? "") !== $ctx["commit"]) {
+            $res["reason"] = "nowy commit kernel-source (" . substr($ctx["commit"], 0, 12) . ", SRCVERSION " . $ctx["srcversion"] . ")";
+        } else {
+            $res["reason"] = "zmieniły się lokalne wejścia (config.toml, fragmenty lub patche)";
+        }
+    }
+    return $res;
+}
+
+# ───────────────────────── etapy ─────────────────────────
+
+##
+ * Uruchamia etapy od $from do $until. $opts: "install_deps", "no_fetch", "fresh", "menuconfig".
+ * Zwraca ["ctx" => …, "pack" => wynik Pack.make albo null].
+##
+func run($cfg, $from = "deps", $until = "package", $opts = []) {
+    $names = stages();
+    $fi = stageIndex($from);
+    $ti = stageIndex($until);
+    if ($fi > $ti) { throw new Exception("--from " . $from . " jest po --until " . $until); }
+    $st = Common.loadState($cfg);
+    $ctx = ($st["ctx"] ?? []);
+    $pack = null;
+    $rpmFile = null;
+    for ($i = $fi; $i <= $ti; $i++) {
+        $name = $names[$i];
+        Common.step("etap " . ($i + 1) . "/" . count($names) . ": " . $name);
+        if ($name === "deps") {
+            Deps.ensure($cfg, ($opts["install_deps"] ?? false) === true, false, $ti >= stageIndex("rpm"));
+            Deps.disk($cfg);
+        } else if ($name === "fetch") {
+            $ctx = Ksrc.sync($cfg, ($opts["no_fetch"] ?? false) !== true);
+            Ksrc.fetchTarball($cfg, $ctx["srcversion"]);
+            $st["ctx"] = $ctx;
+            Common.saveState($cfg, $st);
+        } else {
+            if (!has_key($ctx, "commit") || $fi > stageIndex("fetch")) { $ctx = Ksrc.sync($cfg, false); }
+            if ($name === "tree") {
+                if (($opts["fresh"] ?? false) === true) {
+                    Common.must("rm", ["-rf", Common.treeDir($cfg), Common.stageDir($cfg)]);
+                }
+                Ksrc.fetchTarball($cfg, $ctx["srcversion"]);
+                Ksrc.expandTree($cfg);
+                $r = Series.apply($cfg, Common.treeDir($cfg));
+                $ctx["applied"] = $r["applied"];
+                $st["ctx"] = $ctx;
+                Common.saveState($cfg, $st);
+            } else if ($name === "config") {
+                Kbuild.configure($cfg, ["menuconfig" => ($opts["menuconfig"] ?? false) === true]);
+            } else if ($name === "compile") {
+                Kbuild.compile($cfg);
+            } else if ($name === "package") {
+                $pack = packageStage($cfg, $ctx);
+                $st = Common.loadState($cfg);
+                $st["built"] = [
+                    "krel" => $pack["krel"], "fingerprint" => fingerprint($cfg, $ctx), "commit" => $ctx["commit"],
+                    "srcversion" => $ctx["srcversion"], "tarball" => $pack["tarball"],
+                    "time" => Time.toIso(Time.fromUnix(Time.nowSeconds()))
+                ];
+                Common.saveState($cfg, $st);
+            } else if ($name === "rpm") {
+                $rpmFile = Rpm.build($cfg, rpmManifest($cfg, $pack, $st));
+                $st = Common.loadState($cfg);
+                $st["rpm"] = $rpmFile;
+                Common.saveState($cfg, $st);
+            }
+        }
+    }
+    return ["ctx" => $ctx, "pack" => $pack, "rpm" => $rpmFile];
+}
+
+func packageStage($cfg, $ctx) {
+    $krel = Common.dry() ? "KREL" : Kbuild.kernelRelease($cfg);
+    $stage = Common.stageDir($cfg) . "/" . $krel;
+    Common.must("rm", ["-rf", $stage], ["quiet" => true]);
+    Common.mkdirs($stage);
+    Common.info("moduły → " . $stage . "/usr/lib/modules/" . $krel);
+    Kbuild.modulesInstall($cfg, $stage, $krel);
+    return Pack.make($cfg, [
+        "krel" => $krel,
+        "srcversion" => $ctx["srcversion"],
+        "branch" => $ctx["branch"],
+        "commit" => $ctx["commit"],
+        "fingerprint" => fingerprint($cfg, $ctx),
+        "patches" => Series.hashes($cfg),
+        "image" => Common.dry() ? "arch/x86/boot/bzImage" : Kbuild.imageRel($cfg)
+    ]);
+}
+
+##
+ * Manifest do etapu rpm: z wyniku etapu package w tym samym przebiegu albo z work/stage/KREL (gdy uruchomiono --only rpm).
+##
+func rpmManifest($cfg, $pack, $st) {
+    if ($pack !== null && has_key($pack, "manifest") && count($pack["manifest"]) > 0) { return $pack["manifest"]; }
+    if (Common.dry()) {
+        return ["krel" => "KREL", "srcversion" => "0.0", "built" => "2000-01-01T00:00:00Z", "kernel_source" => ["commit" => "0000000000000000"]];
+    }
+    $built = ($st["built"] ?? null);
+    if ($built === null) { throw new Exception("brak zbudowanego jądra w work/state.json — uruchom najpierw etap „package”"); }
+    $f = Common.stageDir($cfg) . "/" . $built["krel"] . "/var/lib/zenit-kernel/" . $built["krel"] . ".json";
+    if (!Os.isFile($f)) { throw new Exception("brak manifestu " . $f); }
+    return Json.decode(Os.readFile($f));
+}
