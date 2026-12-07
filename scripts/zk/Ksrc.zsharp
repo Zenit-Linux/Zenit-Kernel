@@ -1,0 +1,143 @@
+namespace Ksrc;
+
+import Std.Os;
+import Std.Sh;
+import ./Common;
+
+##
+ * Zenit-Kernel — pozyskanie źródeł:
+ *   1. repozytorium openSUSE/kernel-source (gałąź z configu; płytki klon, aktualizacja przez fetch --depth 1),
+ *   2. tarball kernel.org dla SRCVERSION z rpm/config.sh (+ podpis .sign, weryfikowany przez sequence-patch),
+ *   3. rozwinięcie drzewa: scripts/sequence-patch nakłada wszystkie łatki SUSE na czysty kernel i kładzie .config.
+ * Nasze patche nakłada dopiero moduł `series` na gotowe drzewo.
+##
+
+##
+ * Adresy tarballa i podpisu: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz (+ .tar.sign).
+##
+func tarballUrls($mirror, $version) {
+    $major = split($version, ".")[0];
+    $base = $mirror . "/v" . $major . ".x/linux-" . $version;
+    return ["tar" => $base . ".tar.xz", "sign" => $base . ".tar.sign"];
+}
+
+##
+ * Czy wersja ma gotowy tarball na kernel.org (wydanie, nie rc/next/snapshot).
+##
+func isRelease($version) {
+    if ($version === "" || contains($version, "-") || contains($version, "next")) { return false; }
+    return is_digit(substr($version, 0, 1));
+}
+
+func parseSrcVersion($configSh) {
+    foreach (Sh.textLines($configSh) as $l) {
+        $t = trim($l);
+        if (starts_with($t, "SRCVERSION=")) {
+            $v = substr($t, 11);
+            $v = replace($v, "\"", "");
+            $v = replace($v, "'", "");
+            return trim($v);
+        }
+    }
+    return null;
+}
+
+func readSrcVersion($ksDir) {
+    $f = $ksDir . "/rpm/config.sh";
+    if (!Os.isFile($f)) { throw new Exception("brak " . $f . " — to nie jest drzewo openSUSE/kernel-source"); }
+    $v = parseSrcVersion(Os.readFile($f));
+    if ($v === null || $v === "") { throw new Exception("nie znaleziono SRCVERSION w " . $f); }
+    return $v;
+}
+
+##
+ * Klonuje lub aktualizuje kernel-source. Zwraca ["commit","srcversion","branch"].
+ * $fetch = false: używa tego, co jest na dysku (bez sieci).
+##
+func sync($cfg, $fetch = true) {
+    $ks = Common.ksDir($cfg);
+    $repo = Common.get($cfg, "source.repo");
+    $branch = Common.get($cfg, "source.branch");
+    Common.mkdirs(Common.workDir($cfg));
+    if (!Os.isDir($ks . "/.git")) {
+        Common.info("klonowanie " . $repo . " (gałąź " . $branch . ", płytko)");
+        Common.must("git", ["clone", "--depth", "1", "--branch", $branch, "--single-branch", $repo, $ks]);
+    } else if ($fetch) {
+        Common.info("aktualizacja kernel-source (gałąź " . $branch . ")");
+        Common.must("git", ["-C", $ks, "fetch", "--depth", "1", "origin", $branch]);
+        Common.must("git", ["-C", $ks, "reset", "-q", "--hard", "FETCH_HEAD"]);
+    }
+    if (Common.dry() && !Os.isDir($ks . "/.git")) {
+        return ["commit" => "(dry-run)", "srcversion" => "0.0", "branch" => $branch];
+    }
+    $commit = Sh.out("git", ["-C", $ks, "rev-parse", "HEAD"]);
+    return ["commit" => $commit, "srcversion" => readSrcVersion($ks), "branch" => $branch];
+}
+
+func baseName($url) {
+    $p = split($url, "/");
+    return $p[count($p) - 1];
+}
+
+##
+ * Pobiera tarball i podpis do work/tarballs (wznowienie przez curl, plik .part do czasu ukończenia).
+##
+func fetchTarball($cfg, $version) {
+    if (!isRelease($version)) {
+        throw new Exception("SRCVERSION=" . $version . " to wersja rc/snapshot — nie ma jej na cdn.kernel.org. " .
+            "Użyj stabilnej gałęzi: --set source.branch=stable (albo slowroll), albo włóż linux-" . $version . ".tar.xz i .tar.sign do " . Common.tarDir($cfg));
+    }
+    $dir = Common.tarDir($cfg);
+    Common.mkdirs($dir);
+    $u = tarballUrls(Common.get($cfg, "source.kernel_mirror"), $version);
+    foreach (["tar", "sign"] as $k) {
+        $dest = $dir . "/" . baseName($u[$k]);
+        if (Os.isFile($dest)) { continue; }
+        Common.info("pobieranie " . $u[$k]);
+        Common.must("curl", ["-fL", "--retry", "3", "--connect-timeout", "20", "-o", $dest . ".part", $u[$k]]);
+        Common.must("mv", ["-f", $dest . ".part", $dest]);
+    }
+    return $dir;
+}
+
+##
+ * sequence-patch weryfikuje podpis programem `gpgv`; na openSUSE bywa tylko `gpgv2` — wtedy tworzymy skrót w work/bin.
+ * Zwraca wartość PATH do użycia przy uruchomieniu sequence-patch.
+##
+func buildPath($cfg) {
+    $path = System.env("PATH") ?? "/usr/bin:/bin";
+    if (Common.have("gpgv")) { return $path; }
+    $alt = Os.which("gpgv2");
+    if ($alt === null) { return $path; }
+    $bin = Common.workDir($cfg) . "/bin";
+    Common.mkdirs($bin);
+    if (!Common.dry() && !Os.exists($bin . "/gpgv")) { Os.symlink($alt, $bin . "/gpgv"); }
+    return $bin . ":" . $path;
+}
+
+##
+ * Rozwija drzewo z łatkami SUSE do work/tree i kładzie w nim .config (config/ARCH/FLAVOR).
+##
+func expandTree($cfg) {
+    $ks = Common.ksDir($cfg);
+    $tree = Common.treeDir($cfg);
+    $arch = Common.get($cfg, "kernel.arch");
+    $flavor = Common.get($cfg, "kernel.flavor");
+    if (!Common.dry() && !Os.isFile($ks . "/config/" . $arch . "/" . $flavor)) {
+        $have = [];
+        if (Os.isDir($ks . "/config/" . $arch)) { $have = Os.list($ks . "/config/" . $arch); }
+        throw new Exception("brak config/" . $arch . "/" . $flavor . " w kernel-source (dostępne: " . join(sort($have), ", ") . ")");
+    }
+    $scratch = Common.workDir($cfg) . "/scratch";
+    Common.mkdirs($scratch);
+    Common.info("rozwijanie drzewa (sequence-patch) — to potrwa kilka minut");
+    Common.must("rm", ["-rf", $tree]);
+    Common.must($ks . "/scripts/sequence-patch", [
+        "--fast", "-q",
+        "--dir=" . $scratch,
+        "--patch-dir=" . $tree,
+        "--config=" . $arch . "-" . $flavor
+    ], ["cwd" => $ks, "env" => ["LINUX_TAR_DIR" => Common.tarDir($cfg), "PATH" => buildPath($cfg)]]);
+    if (!Common.dry() && !Os.isFile($tree . "/Makefile")) { throw new Exception("sequence-patch nie utworzył drzewa w " . $tree); }
+    return $tree;
+}
