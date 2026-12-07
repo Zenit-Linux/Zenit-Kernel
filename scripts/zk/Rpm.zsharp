@@ -1,0 +1,146 @@
+namespace Rpm;
+
+import Std.Os;
+import Std.Sh;
+import Std.Path;
+import ./Common;
+
+##
+ * Zenit-Kernel — pakiet RPM dla openSUSE z już zbudowanego jądra (work/stage/KREL). Nic nie kompiluje: spec tylko kopiuje
+ * gotowe pliki do buildroot. Pakiet:
+ *   • nazywa się kernel-zenit i ma `Provides: multiversion(kernel)` — na openSUSE (zypp.conf: multiversion) kolejne wersje
+ *     instalują się OBOK siebie, a działające jądro nie jest usuwane przy aktualizacji,
+ *   • %post: depmod, initrd (dracut, domyślnie generyczny), odświeżenie menu rozruchu — wg install.* z config.toml,
+ *   • %postun (przy usunięciu): odświeżenie menu rozruchu; initrd jest %ghost i znika razem z pakietem.
+ * Pakiet jest niepodpisany: `zypper install --allow-unsigned-rpm PLIK.rpm` albo podpisz go własnym kluczem GPG.
+##
+
+##
+ * Wersja RPM z wersji jądra: „7.3.7-zenit” (localversion „-zenit”) => „7.3.7”; „7.4-rc5” => „7.4~rc5”.
+##
+func rpmVersion($krel, $localversion) {
+    $v = $krel;
+    if ($localversion !== "" && ends_with($v, $localversion)) { $v = substr($v, 0, strlen($v) - strlen($localversion)); }
+    return replace($v, "-", "~");
+}
+
+##
+ * Release: znacznik czasu budowy (YYYYMMDDHHMM z ISO „2026-12-06T13:27:28Z”) — kolejne budowy tej samej wersji
+ * jądra są różnymi wydaniami pakietu.
+##
+func rpmRelease($builtIso) {
+    $d = "";
+    foreach (chars(substr($builtIso, 0, 16)) as $c) { if (is_digit($c)) { $d = $d . $c; } }
+    return $d === "" ? "1" : $d;
+}
+
+func bootCmd($bootloader, $verb, $krel) {
+    if ($bootloader === "grub2-mkconfig") {
+        return "if command -v grub2-mkconfig >/dev/null 2>&1; then grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || :\n" .
+               "elif command -v grub-mkconfig >/dev/null 2>&1; then grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || :; fi";
+    }
+    if ($bootloader === "update-bootloader") { return "update-bootloader --refresh >/dev/null 2>&1 || :"; }
+    if ($bootloader === "kernel-install") {
+        if ($verb === "add") { return "kernel-install add " . $krel . " /boot/vmlinuz-" . $krel . " >/dev/null 2>&1 || :"; }
+        return "kernel-install remove " . $krel . " >/dev/null 2>&1 || :";
+    }
+    return ":";
+}
+
+func initrdCmd($mode, $krel) {
+    if ($mode === "none") { return ":"; }
+    $flags = $mode === "generic" ? "--no-hostonly --no-hostonly-cmdline" : "--hostonly";
+    return "if command -v dracut >/dev/null 2>&1; then dracut --force " . $flags . " --kver " . $krel . " /boot/initrd-" . $krel . " || :; fi";
+}
+
+##
+ * Tekst pliku .spec. $p: ["krel","localversion","built","srcversion","commit","bootloader","initrd"].
+ * Ścieżka do katalogu stage przekazywana jest makrem %{_stagedir} (rpmbuild --define).
+##
+func specText($p) {
+    $krel = $p["krel"];
+    $ver = rpmVersion($krel, $p["localversion"]);
+    $rel = rpmRelease($p["built"]);
+    $s = [];
+    $s[] = "%global debug_package %{nil}";
+    $s[] = "%global __os_install_post %{nil}";
+    $s[] = "%global _build_id_links none";
+    $s[] = "%global _unpackaged_files_terminate_build 0";
+    $s[] = "";
+    $s[] = "Name:           kernel-zenit";
+    $s[] = "Version:        " . $ver;
+    $s[] = "Release:        " . $rel;
+    $s[] = "Summary:        Zenit Linux kernel (openSUSE kernel-source + Zenit patches)";
+    $s[] = "License:        GPL-2.0-only";
+    $s[] = "Group:          System/Kernel";
+    $s[] = "URL:            https://github.com/Zenit-Linux/Zenit-Kernel";
+    $s[] = "AutoReqProv:    no";
+    $s[] = "Requires(post): kmod";
+    if ($p["initrd"] !== "none") { $s[] = "Requires(post): dracut"; }
+    $s[] = "Provides:       multiversion(kernel)";
+    $s[] = "";
+    $s[] = "%description";
+    $s[] = "Kernel " . $krel . " built from openSUSE kernel-source " . $p["srcversion"] . " (commit " . substr($p["commit"], 0, 12) . ")";
+    $s[] = "with the Zenit patch series and generic-hardware (x86-64-v1) configuration. Installs next to other kernels.";
+    $s[] = "";
+    $s[] = "%prep";
+    $s[] = "%build";
+    $s[] = "%install";
+    $s[] = "mkdir -p %{buildroot}";
+    $s[] = "cp -a %{_stagedir}/. %{buildroot}/";
+    $s[] = "rm -rf %{buildroot}/var";
+    $s[] = "";
+    $s[] = "%files";
+    $s[] = "%defattr(-,root,root,-)";
+    $s[] = "/boot/vmlinuz-" . $krel;
+    $s[] = "/boot/System.map-" . $krel;
+    $s[] = "/boot/config-" . $krel;
+    $s[] = "%ghost /boot/initrd-" . $krel;
+    $s[] = "/usr/lib/modules/" . $krel;
+    $s[] = "";
+    $s[] = "%post";
+    $s[] = "depmod -a " . $krel . " || :";
+    $s[] = initrdCmd($p["initrd"], $krel);
+    $s[] = bootCmd($p["bootloader"], "add", $krel);
+    $s[] = "";
+    $s[] = "%postun";
+    $s[] = "if [ \"$1\" = 0 ]; then";
+    $s[] = bootCmd($p["bootloader"], "remove", $krel);
+    $s[] = "fi";
+    $s[] = ":";
+    return join($s, "\n") . "\n";
+}
+
+##
+ * Buduje RPM z work/stage/KREL. Zwraca ścieżkę pliku .rpm w out_dir.
+ * $m: manifest ("krel","srcversion","built","kernel_source" => ["commit"]).
+##
+func build($cfg, $m) {
+    $krel = $m["krel"];
+    $stage = Common.stageDir($cfg) . "/" . $krel;
+    if (!Common.dry() && !Os.isDir($stage . "/usr/lib/modules/" . $krel)) { throw new Exception("brak " . $stage . " — uruchom najpierw etap „package”"); }
+    if (!Common.dry() && !Common.have("rpmbuild")) { throw new Exception("brak rpmbuild (openSUSE: zypper install rpm-build)"); }
+    $top = Common.workDir($cfg) . "/rpmbuild";
+    Common.must("rm", ["-rf", $top], ["quiet" => true]);
+    foreach (["SPECS", "BUILD", "RPMS", "SRPMS", "SOURCES"] as $d) { Common.mkdirs($top . "/" . $d); }
+    $spec = $top . "/SPECS/kernel-zenit.spec";
+    if (!Common.dry()) {
+        Os.writeFile($spec, specText([
+            "krel" => $krel, "localversion" => Common.get($cfg, "kernel.localversion"), "built" => $m["built"],
+            "srcversion" => $m["srcversion"], "commit" => $m["kernel_source"]["commit"],
+            "bootloader" => Common.get($cfg, "install.bootloader"), "initrd" => Common.get($cfg, "install.initrd")
+        ]));
+    }
+    Common.info("rpmbuild " . $spec);
+    Common.must("rpmbuild", ["-bb", "--define", "_topdir " . $top, "--define", "_stagedir " . $stage, $spec]);
+    if (Common.dry()) { return "(dry-run)"; }
+    $found = Sh.glob($top . "/RPMS/*/kernel-zenit-*.rpm");
+    if (count($found) === 0) { throw new Exception("rpmbuild nie utworzył pakietu w " . $top . "/RPMS"); }
+    $out = Common.outDir($cfg);
+    Common.mkdirs($out);
+    $dest = $out . "/" . Path.basename($found[0]);
+    Common.must("cp", ["-f", $found[0], $dest], ["quiet" => true]);
+    Os.writeFile($dest . ".sha256", Common.sha256File($dest) . "  " . Path.basename($dest) . "\n");
+    Common.ok("pakiet RPM: " . $dest . " (" . Common.humanSize(Os.size($dest)) . ")");
+    return $dest;
+}
