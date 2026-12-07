@@ -1,1 +1,69 @@
+#!/usr/bin/env zsi
+##
+ * Zenit-Kernel — instalacja zbudowanego jądra (obok istniejących; nic nie nadpisuje).
+ *
+ *   zsi scripts/install.zsharp                    instaluje najnowsze archiwum z out/
+ *   zsi scripts/install.zsharp PLIK.tar.zst       instaluje wskazane archiwum
+ *   zsi scripts/install.zsharp PLIK.rpm           instaluje pakiet RPM przez zypper
+ *   zsi scripts/install.zsharp list               lista zainstalowanych jąder Zenit
+ *   zsi scripts/install.zsharp remove KREL        usuwa jądro (nie działające)
+ *   zsi scripts/install.zsharp prune              zostawia install.keep najnowszych
+ * Wymaga root (sudo dla poszczególnych poleceń). Opcje: --force, --no-snapshot, --tuning, --dry-run.
+##
+import Std.Args;
+import Std.Sh;
+import ./zk/Common;
+import ./zk/Pipeline;
+import ./zk/Inst;
 
+func spec() {
+    $opts = Pipeline.commonOptions();
+    foreach ([
+        ["long" => "force", "short" => "f", "flag" => true, "help" => "pomiń testy bezpieczeństwa (Secure Boot, miejsce, już zainstalowane)"],
+        ["long" => "no-snapshot", "flag" => true, "help" => "nie twórz migawki snapper"],
+        ["long" => "tuning", "flag" => true, "help" => "zainstaluj też tuning/ (sysctl + reguły udev I/O)"]
+    ] as $o) { $opts[] = $o; }
+    return ["name" => "install.zsharp", "version" => "0.1.0", "positional" => "[PLIK | list | remove KREL | prune]",
+        "summary" => "Instaluje, wypisuje i usuwa jądra Zenit.", "options" => $opts];
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho($e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    $o = $a["opts"];
+    $pos = $a["args"];
+    try {
+        $cfg = Pipeline.configFrom($a);
+        $first = count($pos) > 0 ? $pos[0] : null;
+        if ($first === "list") {
+            $run = Common.running();
+            foreach (Inst.installedKrels() as $k) {
+                echo $k["krel"] . ($k["krel"] === $run ? "  (uruchomione)" : ""), "  zbudowano " . $k["built"], "  src " . $k["srcversion"];
+            }
+            return 0;
+        }
+        if ($first === "remove") {
+            if (count($pos) < 2) { eecho("remove wymaga wersji jądra (zob. `list`)"); return 2; }
+            Inst.remove($cfg, $pos[1]);
+            return 0;
+        }
+        if ($first === "prune") {
+            $gone = Inst.prune($cfg, Common.get($cfg, "install.keep"));
+            Common.ok("usunięto " . count($gone) . " starych jąder");
+            return 0;
+        }
+        $tar = $first !== null ? $first : Inst.latestTarball($cfg);
+        if ($tar === null) { throw new Exception("brak archiwum w " . Common.outDir($cfg) . " — najpierw: zsi scripts/build.zsharp"); }
+        if (ends_with($tar, ".rpm")) { Inst.installRpm($tar); return 0; }
+        Inst.install($cfg, $tar, [
+            "force" => $o["force"],
+            "snapshot" => $o["no-snapshot"] ? false : null,
+            "tuning" => $o["tuning"] ? true : null
+        ]);
+    } catch (Exception $e) {
+        Sh.error($e->getMessage());
+        return 1;
+    }
+    return 0;
+}
