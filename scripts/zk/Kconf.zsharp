@@ -1,0 +1,197 @@
+namespace Kconf;
+
+import Std.Os;
+import Std.Sh;
+
+##
+ * Zenit-Kernel — operacje na konfiguracji jądra (.config) w czystym Z#, bez zależności od drzewa źródeł:
+ *   parseFragment($tekst)   fragment (CONFIG_X=y / # CONFIG_X is not set) => lista ["sym","value"]
+ *   parseConfig($tekst)     .config => [SYMBOL => wartość]   („is not set” => "n")
+ *   merge($config, $wpisy)  nakłada wpisy na .config (zastępuje w miejscu, nowe dopisuje na końcu)
+ *   verify($wpisy, $final)  porównuje to, co chcieliśmy, z tym, co zostało po `make olddefconfig`
+ *   checkRequired / checkForbidden / diff
+ * Dzięki temu logika da się testować na prawdziwym config/x86_64/default z openSUSE bez budowania jądra.
+ * Uwaga: zmiana „choice” (np. THP, kompresja jądra) wymaga jawnego ustawienia WSZYSTKICH członków wyboru,
+ * jak w zwykłych fragmentach merge_config.sh — zob. config/zenit.fragment.
+##
+
+func symOfLine($line) {
+    # „CONFIG_X=wartość”  albo  „# CONFIG_X is not set”
+    if (starts_with($line, "CONFIG_")) {
+        $i = index_of($line, "=");
+        if ($i > 7) { return substr($line, 7, $i - 7); }
+        return null;
+    }
+    if (starts_with($line, "# CONFIG_") && ends_with($line, " is not set")) {
+        $n = strlen($line);
+        return substr($line, 9, $n - 9 - 11);
+    }
+    return null;
+}
+
+func valueOfLine($line) {
+    if (starts_with($line, "CONFIG_")) {
+        $i = index_of($line, "=");
+        return substr($line, $i + 1);
+    }
+    return "n";
+}
+
+func canonicalLine($sym, $value) {
+    if ($value === "n") { return "# CONFIG_" . $sym . " is not set"; }
+    return "CONFIG_" . $sym . "=" . $value;
+}
+
+##
+ * Fragment => lista ["sym" => "NAZWA", "value" => "y|m|n|liczba|\"tekst\""] w kolejności pojawiania się.
+ * Zła linia (nie komentarz, nie pusta, nie CONFIG_…) => Exception z numerem linii.
+##
+func parseFragment($text, $label = "fragment") {
+    $res = [];
+    $no = 0;
+    foreach (Sh.textLines($text) as $raw) {
+        $no++;
+        $l = trim($raw);
+        if ($l === "") { continue; }
+        $sym = symOfLine($l);
+        if ($sym !== null) {
+            $res[] = ["sym" => $sym, "value" => valueOfLine($l)];
+        } else if (starts_with($l, "#")) {
+            continue;
+        } else {
+            throw new Exception($label . ":" . $no . ": nierozpoznana linia: " . $l);
+        }
+    }
+    return $res;
+}
+
+func parseConfig($text) {
+    $m = [];
+    foreach (Sh.textLines($text) as $l) {
+        $sym = symOfLine($l);
+        if ($sym !== null) { $m[$sym] = valueOfLine($l); }
+    }
+    return $m;
+}
+
+##
+ * Nakłada wpisy na tekst .config. Zwraca ["text" => nowy tekst, "replaced" => liczba zmienionych linii, "appended" => [symbole dopisane]].
+ * Przy powtórzonym symbolu wygrywa ostatni wpis (późniejszy fragment nadpisuje wcześniejszy).
+##
+func merge($configText, $entries) {
+    $want = [];
+    foreach ($entries as $e) { $want[$e["sym"]] = $e["value"]; }
+    $seen = [];
+    $out = [];
+    $replaced = 0;
+    foreach (Sh.textLines($configText) as $l) {
+        $sym = symOfLine($l);
+        if ($sym !== null && has_key($want, $sym)) {
+            if (!has_key($seen, $sym)) {
+                $new = canonicalLine($sym, $want[$sym]);
+                if ($new !== $l) { $replaced++; }
+                $out[] = $new;
+                $seen[$sym] = true;
+            }
+            continue;
+        }
+        $out[] = $l;
+    }
+    $appended = [];
+    foreach ($want as $sym => $value) {
+        if (!has_key($seen, $sym)) {
+            $out[] = canonicalLine($sym, $value);
+            $appended[] = $sym;
+        }
+    }
+    return ["text" => join($out, "\n") . "\n", "replaced" => $replaced, "appended" => $appended];
+}
+
+##
+ * Porównanie życzeń z wynikiem `make olddefconfig`. Zwraca listę problemów
+ * ["sym","want","got","kind"], gdzie kind to:
+ *   "absent"   — symbol nie istnieje w tym drzewie albo jego zależności nie są spełnione (Kconfig go pominął),
+ *   "differs"  — Kconfig ustawił inną wartość niż chcieliśmy (np. brak zależności, konflikt choice).
+ * „Chcemy n, a symbolu nie ma” NIE jest problemem. „Chcemy m, a wyszło y” to łagodna różnica (kind "promoted").
+##
+func verify($entries, $finalText) {
+    $final = parseConfig($finalText);
+    $want = [];
+    foreach ($entries as $e) { $want[$e["sym"]] = $e["value"]; }
+    $res = [];
+    foreach ($want as $sym => $value) {
+        $got = has_key($final, $sym) ? $final[$sym] : null;
+        if ($got === $value) { continue; }
+        if ($got === null) {
+            if ($value === "n") { continue; }
+            $res[] = ["sym" => $sym, "want" => $value, "got" => "(brak)", "kind" => "absent"];
+        } else if ($value === "m" && $got === "y") {
+            $res[] = ["sym" => $sym, "want" => $value, "got" => $got, "kind" => "promoted"];
+        } else {
+            $res[] = ["sym" => $sym, "want" => $value, "got" => $got, "kind" => "differs"];
+        }
+    }
+    return $res;
+}
+
+##
+ * Symbole z listy $required, które w końcowym configu nie są ani y, ani m.
+##
+func missingRequired($required, $finalText) {
+    $final = parseConfig($finalText);
+    $bad = [];
+    foreach ($required as $sym) {
+        $v = has_key($final, $sym) ? $final[$sym] : "n";
+        if ($v !== "y" && $v !== "m") { $bad[] = $sym; }
+    }
+    return $bad;
+}
+
+##
+ * Symbole z listy $forbidden, które w końcowym configu są włączone (y/m).
+##
+func presentForbidden($forbidden, $finalText) {
+    $final = parseConfig($finalText);
+    $bad = [];
+    foreach ($forbidden as $sym) {
+        if (has_key($final, $sym) && ($final[$sym] === "y" || $final[$sym] === "m")) { $bad[] = $sym; }
+    }
+    return $bad;
+}
+
+##
+ * Różnice między dwoma configami: lista ["sym","old","new"] posortowana po nazwie symbolu.
+ * Symbol obecny tylko w jednym configu ma po drugiej stronie "(brak)".
+##
+func diff($oldText, $newText) {
+    $a = parseConfig($oldText);
+    $b = parseConfig($newText);
+    $names = [];
+    foreach ($a as $k => $v) { $names[$k] = true; }
+    foreach ($b as $k => $v) { $names[$k] = true; }
+    $res = [];
+    foreach (sort(keys($names)) as $k) {
+        $va = has_key($a, $k) ? $a[$k] : "(brak)";
+        $vb = has_key($b, $k) ? $b[$k] : "(brak)";
+        if ($va !== $vb) { $res[] = ["sym" => $k, "old" => $va, "new" => $vb]; }
+    }
+    return $res;
+}
+
+func diffText($changes) {
+    $l = [];
+    foreach ($changes as $c) { $l[] = $c["sym"] . ": " . $c["old"] . " -> " . $c["new"]; }
+    return join($l, "\n") . (count($l) > 0 ? "\n" : "");
+}
+
+##
+ * Wczytuje listę fragmentów (ścieżki bezwzględne) i zwraca jedną listę wpisów w kolejności priorytetu.
+##
+func loadFragments($paths) {
+    $all = [];
+    foreach ($paths as $p) {
+        if (!Os.isFile($p)) { throw new Exception("brak fragmentu konfiguracji: " . $p); }
+        foreach (parseFragment(Os.readFile($p), $p) as $e) { $all[] = $e; }
+    }
+    return $all;
+}
