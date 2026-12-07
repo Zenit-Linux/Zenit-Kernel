@@ -1,0 +1,48 @@
+namespace Fixtures;
+
+import Std.Os;
+import Std.Sh;
+
+##
+ * Atrapy do testów: lokalne „kernel-source” (git) z fałszywym sequence-patch i Makefile udającym jądro, atrapa kernel.org.
+##
+
+func required() {
+    return ["MODULES", "BLK_DEV_INITRD", "DEVTMPFS", "EFI_STUB", "SATA_AHCI", "ATA_PIIX", "ATA_GENERIC", "BLK_DEV_NVME", "USB_STORAGE", "USB_XHCI_HCD", "USB_EHCI_HCD", "USB_OHCI_HCD", "USB_UHCI_HCD", "EXT4_FS", "BTRFS_FS", "XFS_FS", "VFAT_FS", "SCSI_SYM53C8XX_2", "E1000E", "R8169", "IWLWIFI", "SND_HDA_INTEL"];
+}
+
+func sample() {
+    $l = ["CONFIG_LOCALVERSION=\"-default\"", "# CONFIG_LOCALVERSION_AUTO is not set", "# CONFIG_X86_NATIVE_CPU is not set", "CONFIG_RUST=y", "CONFIG_LRU_GEN=y", "# CONFIG_LRU_GEN_ENABLED is not set"];
+    foreach (required() as $r) { $l[] = "CONFIG_" . $r . "=m"; }
+    return join($l, "\n") . "\n";
+}
+
+func writeFixtures($t) {
+    $ks = $t . "/ks-origin";
+    Os.mkdir($ks); Os.mkdir($ks . "/rpm"); Os.mkdir($ks . "/scripts"); Os.mkdir($ks . "/config"); Os.mkdir($ks . "/config/x86_64");
+    Os.writeFile($ks . "/rpm/config.sh", "SRCVERSION=7.3\n");
+    Os.writeFile($ks . "/config/x86_64/default", sample());
+    # atrapa sequence-patch: tworzy drzewo z Makefile udającym jądro
+    Os.writeFile($ks . "/scripts/sequence-patch",
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --patch-dir=*) T=\"${a#--patch-dir=}\";; esac; done\n" .
+        "mkdir -p \"$T/kernel\"; cp \"$(dirname \"$0\")/../config/x86_64/default\" \"$T/.config\"\n" .
+        "printf 'int x = 1;\\n' > \"$T/kernel/sched.c\"\ncp \"$(dirname \"$0\")/../Makefile.fake\" \"$T/Makefile\"\n");
+    File.chmod($ks . "/scripts/sequence-patch", 493);
+    Os.writeFile($ks . "/Makefile.fake",
+        "KREL = $(shell sed -n 's/^CONFIG_LOCALVERSION=\"\\(.*\\)\"/7.3.7\\1/p' .config)\n" .
+        "all:\n\tmkdir -p arch/x86/boot && echo img > arch/x86/boot/bzImage && echo map > System.map\n" .
+        "olddefconfig:\n\t@true\nkernelrelease:\n\t@echo $(KREL)\nimage_name:\n\t@echo arch/x86/boot/bzImage\n" .
+        "modules_install:\n\tmkdir -p $(INSTALL_MOD_PATH)/lib/modules/$(KREL) && echo m > $(INSTALL_MOD_PATH)/lib/modules/$(KREL)/a.ko && ln -s /nonexistent $(INSTALL_MOD_PATH)/lib/modules/$(KREL)/build\n");
+    Sh.check(Sh.run("git", ["-C", $ks, "init", "-q", "-b", "stable"]), "git init");
+    Sh.check(Sh.run("git", ["-C", $ks, "add", "-A"]), "git add");
+    Sh.check(Sh.run("git", ["-C", $ks, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]), "git commit");
+    # atrapa kernel.org (curl file://)
+    Os.mkdir($t . "/mirror"); Os.mkdir($t . "/mirror/v7.x");
+    Os.writeFile($t . "/mirror/v7.x/linux-7.3.tar.xz", "x");
+    Os.writeFile($t . "/mirror/v7.x/linux-7.3.tar.sign", "x");
+    # patch własny
+    Os.mkdir($t . "/patches");
+    Os.writeFile($t . "/patches/0001-x.patch", "--- a/kernel/sched.c\n+++ b/kernel/sched.c\n@@ -1 +1 @@\n-int x = 1;\n+int x = 2;\n");
+    Os.writeFile($t . "/patches/0002-bad.patch", "--- a/nic.c\n+++ b/nic.c\n@@ -1 +1 @@\n-a\n+b\n");
+    return $ks;
+}
