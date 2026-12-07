@@ -1,0 +1,18 @@
+#!/usr/bin/env zsi
+##
+ * Uruchamia komplet testów Zenit-Kernel (tests/unit.zsharp, tests/pipeline.zsharp). Kod wyjścia: 0 = wszystko przeszło.
+ * Użycie: zsi tests/run.zsharp
+##
+import Std.Os;
+import Std.Path;
+
+func main() {
+    $here = Path.dirname(Path.absolute(System.args()[0]));
+    $zsi = Os.env("ZSI", "zsi");
+    $bad = 0;
+    foreach (["unit.zsharp", "pipeline.zsharp"] as $f) {
+        echo "== " . $f;
+        if (Os.exec($zsi, [$here . "/" . $f]) !== 0) { $bad++; }
+    }
+    return $bad === 0 ? 0 : 1;
+}
