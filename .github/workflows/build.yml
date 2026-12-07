@@ -1,1 +1,123 @@
+name: build
 
+# test   — przy każdym pushu/PR: składnia, testy jednostkowe i potoku (w tym prawdziwy rpmbuild na atrapie jądra).
+# kernel — pełna budowa jądra z źródeł openSUSE skryptami Z# w kontenerze openSUSE Tumbleweed + pakiet .rpm.
+#          Uruchamia się ręcznie (Actions → build → Run workflow) albo po wypchnięciu tagu v* (wtedy też tworzy Release).
+#          Na darmowym runnerze trwa kilka godzin (limit zadania: 6 h), dlatego domyślnie z config/nodebug.fragment.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "gałąź openSUSE/kernel-source (stable, slowroll, SLE15-SP7…)"
+        default: "stable"
+      nodebug:
+        description: "bez DWARF/BTF (szybciej i mniej miejsca; traci BTF/eBPF CO-RE i sched_ext)"
+        type: boolean
+        default: true
+      localversion:
+        description: "końcówka wersji jądra"
+        default: "-zenit"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ZS_INSTALL_URL: https://raw.githubusercontent.com/Zenit-Linux/Z-Sharp/main/scripts/Linux-Distributions/install.sh
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zależności testów (rpmbuild, patch, git)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm patch git zstd
+      - name: Zainstaluj zsi
+        run: |
+          curl -fsSL "$ZS_INSTALL_URL" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --immutable zsi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Składnia skryptów
+        run: |
+          for f in scripts/*.zsharp scripts/zk/*.zsharp tests/*.zsharp; do zsi --check "$f"; done
+      - name: Testy
+        run: zsi tests/run.zsharp
+
+  kernel:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    env:
+      BRANCH: ${{ inputs.branch || 'stable' }}
+      LOCALVERSION: ${{ inputs.localversion || '-zenit' }}
+      NODEBUG: ${{ inputs.nodebug == false && 'false' || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zwolnij miejsce na dysku
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo mkdir -p /mnt/zk-work
+          sudo chown "$USER" /mnt/zk-work
+          df -h / /mnt
+
+      - name: Zbuduj jądro i pakiet RPM (openSUSE Tumbleweed)
+        run: |
+          FRAGS="config/zenit.fragment,config/norust.fragment"
+          if [ "$NODEBUG" = "true" ]; then FRAGS="$FRAGS,config/nodebug.fragment"; fi
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/src -v /mnt/zk-work:/work -w /src \
+            -e BRANCH -e LOCALVERSION -e FRAGS="$FRAGS" -e ZS_INSTALL_URL \
+            opensuse/tumbleweed bash -euxo pipefail -c '
+              zypper --non-interactive install --no-recommends git-core curl tar gzip xz zstd which rpm-build
+              curl -fsSL "$ZS_INSTALL_URL" | sh -s -- --prefix /usr/local/bin zsi
+              zsi tests/run.zsharp
+              zsi scripts/build.zsharp --install-deps --rpm \
+                -s "source.branch=$BRANCH" \
+                -s "kernel.localversion=$LOCALVERSION" \
+                -s "kernel.fragments=$FRAGS" \
+                -s build.work_dir=/work -s build.nice=0 -s build.ccache=false
+            '
+
+      - name: Podsumowanie
+        run: |
+          ls -lh out/
+          {
+            echo "### Zbudowane artefakty"
+            echo '```'
+            (cd out && sha256sum zenit-kernel-*.tar.* kernel-zenit-*.rpm)
+            echo '```'
+            echo "Instalacja RPM: \`sudo zypper install --allow-unsigned-rpm ./kernel-zenit-*.rpm\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenit-kernel
+          path: |
+            out/kernel-zenit-*.rpm
+            out/zenit-kernel-*.tar.*
+            out/*.sha256
+            out/config-*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Release (tylko tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/kernel-zenit-*.rpm
+            out/zenit-kernel-*.tar.*
+            out/*.sha256
+            out/config-*
