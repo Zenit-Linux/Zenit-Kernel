@@ -1,0 +1,74 @@
+#!/usr/bin/env zsi
+##
+ * Test potoku (fetch → package) i instalatora (odczyt manifestu) na atrapach z Fixtures.zsharp.
+##
+import Std.Os;
+import Std.Sh;
+import ../scripts/zk/Common;
+import ../scripts/zk/Pipeline;
+import ../scripts/zk/Inst;
+import ./Fixtures;
+
+class T { public static $fail = 0; public static $n = 0; }
+
+func check($name, $cond) {
+    T.n = T.n + 1;
+    if ($cond) { echo "ok   " . $name; } else { echo "FAIL " . $name; T.fail = T.fail + 1; }
+}
+
+func main() {
+    $t = Os.mkdtemp("zk-pipe-");
+    try {
+        $ks = Fixtures.writeFixtures($t);
+        Os.writeFile($t . "/patches/series", "0001-x.patch\n?0002-bad.patch\n");
+        $cfg = Common.load(null, [
+            "source.repo=" . $ks, "source.kernel_mirror=file://" . $t . "/mirror", "build.work_dir=" . $t . "/work",
+            "build.out_dir=" . $t . "/out", "patches.dir=" . $t . "/patches", "build.min_free_gib=0", "build.ccache=false", "build.nice=0", "build.jobs=1"
+        ]);
+        $ctx = ["commit" => ""];
+        $st = Pipeline.status($cfg, true);
+        check("status: przed budową potrzebna budowa", $st["needs_build"] === true);
+        $res = Pipeline.run($cfg, "fetch", Common.have("rpmbuild") ? "rpm" : "package", []);
+        $tar = $res["pack"]["tarball"];
+        check("package: archiwum i suma", Os.isFile($tar) && Os.isFile($tar . ".sha256") && $res["pack"]["krel"] === "7.3.7-zenit");
+        $l = Sh.out("tar", ["-tf", $tar]);
+        check("archiwum: vmlinuz, config, moduł", contains($l, "boot/vmlinuz-7.3.7-zenit") && contains($l, "boot/config-7.3.7-zenit") && contains($l, "usr/lib/modules/7.3.7-zenit/a.ko"));
+        check("archiwum: bez dowiązania build", !contains($l, "modules/7.3.7-zenit/build"));
+        if (Common.have("rpmbuild")) {
+            $rpm = $res["rpm"];
+            check("rpm: plik powstał", $rpm !== null && Os.isFile($rpm) && ends_with($rpm, ".rpm"));
+            $prov = Sh.out("rpm", ["-qp", "--provides", $rpm]);
+            check("rpm: Provides multiversion(kernel)", contains($prov, "multiversion(kernel)"));
+            $fl = Sh.out("rpm", ["-qlp", $rpm]);
+            check("rpm: pliki jądra i moduł, bez /var", contains($fl, "/boot/vmlinuz-7.3.7-zenit") && contains($fl, "/usr/lib/modules/7.3.7-zenit/a.ko") && !contains($fl, "/var/lib"));
+            $sc = Sh.out("rpm", ["-qp", "--scripts", $rpm]);
+            check("rpm: scriptlet %post z depmod", contains($sc, "depmod -a 7.3.7-zenit"));
+            check("rpm: wersja 7.3.7", contains(Sh.out("rpm", ["-qp", "--qf", "%{VERSION}", $rpm]), "7.3.7"));
+        } else {
+            echo "pomijam testy RPM (brak rpmbuild)";
+        }
+        $man = Inst.readManifest($tar);
+        check("manifest: krel, commit, patche", $man["krel"] === "7.3.7-zenit" && strlen($man["kernel_source"]["commit"]) === 40 && count($man["patches"]) >= 2);
+        $cfgOut = Os.readFile(Common.treeDir($cfg) . "/.config");
+        check("config: LOCALVERSION z config.toml, Rust wyłączony, MGLRU włączone",
+            contains($cfgOut, "CONFIG_LOCALVERSION=\"-zenit\"") && contains($cfgOut, "# CONFIG_RUST is not set") && contains($cfgOut, "CONFIG_LRU_GEN_ENABLED=y"));
+        check("config.diff zapisany", Os.isFile(Common.workDir($cfg) . "/config.diff"));
+        $st2 = Pipeline.status($cfg, false);
+        check("status: po budowie aktualne", $st2["needs_build"] === false);
+        $cfg2 = Common.load(null, ["source.repo=" . $ks, "source.kernel_mirror=file://" . $t . "/mirror", "build.work_dir=" . $t . "/work",
+            "build.out_dir=" . $t . "/out", "patches.dir=" . $t . "/patches", "kernel.localversion=-inny"]);
+        check("status: zmiana configu => przebudowa", Pipeline.status($cfg2, false)["needs_build"] === true);
+
+        # wymagane opcje: usunięcie jednej wymusza błąd
+        $broken = Common.load(null, ["source.repo=" . $ks, "build.work_dir=" . $t . "/work", "build.out_dir=" . $t . "/out", "patches.dir=" . $t . "/patches",
+            "verify.required=NIEISTNIEJACA_OPCJA_ZZZ"]);
+        $e1 = false;
+        try { Pipeline.run($broken, "config", "config", []); } catch (Exception $e) { $e1 = contains($e->getMessage(), "NIEISTNIEJACA_OPCJA_ZZZ"); }
+        check("verify.required: brak opcji zatrzymuje budowę", $e1);
+    } finally {
+        Os.removeAll($t);
+    }
+    echo "";
+    echo T.n . " testów, błędów: " . T.fail;
+    return T.fail === 0 ? 0 : 1;
+}
